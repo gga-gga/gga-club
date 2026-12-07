@@ -46,6 +46,10 @@ final class ViewController: UIViewController, ARSCNViewDelegate {
     var guidanceStartedAt: TimeInterval?
     var guidanceStartedDate: Date?
     var pendingOGMCapture: (snapshot: OGMMapView.Snapshot, info: OGMCaptureInfo)?
+    /// 検証用：誘導中の指標（到着判定までの時間・聞き直し・案内先の切り替え。メインスレッド）
+    var guidanceMetrics = OGMGuidanceMetrics()
+    /// 検証用：誘導中に実際に歩いた距離（stateQueue で保護。描画スレッドが積み上げる）
+    var guidanceWalk = GuidanceWalkMeter()
     var viewSize: CGSize = .zero // メインでのみ更新（BGからUIViewを触らない）
     var displayOrientation: UIInterfaceOrientation = .portrait // 同上（画面座標への変換に使う）
 
@@ -241,6 +245,8 @@ final class ViewController: UIViewController, ARSCNViewDelegate {
         guard let frame = sceneView.session.currentFrame else { return }
         let m = frame.camera.transform
         let cameraPosition = simd_float3(m.columns.3.x, m.columns.3.y, m.columns.3.z)
+        // 検証用：誘導中に実際に歩いた距離を積み上げる（誘導中でなければ何もしない）
+        stateQueue.sync { self.guidanceWalk.add(cameraPosition) }
 
         // ここ（描画スレッド）では計算だけを行い、読み上げ・振動・画面表示はメインスレッドで行う
         // トラックの時刻は推論側と同じ時計（CACurrentMediaTime）で扱う
@@ -275,6 +281,7 @@ final class ViewController: UIViewController, ARSCNViewDelegate {
                                       planStatus: plan.statusText,
                                       floorY: ogmEngine.floorY,
                                       targetDistance: guidance?.distance,
+                                      pathLength: plan.status == .success ? plan.pathLength : nil,
                                       availableSeatCount: step.availableSeatCount,
                                       personCount: step.currentPersonCount,
                                       trackingText: trackingQuality.debugText)
@@ -297,6 +304,8 @@ final class ViewController: UIViewController, ARSCNViewDelegate {
                 self.TextView.accessibilityValue = trackList
             }
             if step.shouldBeginArrival {
+                // 検証用：到着判定までの時間を記録する（最初の到着判定だけ）
+                self.noteGuidanceArrival()
                 self.beginArrivalDecision()
             }
             self.latestGuidance = guidance
@@ -307,6 +316,8 @@ final class ViewController: UIViewController, ARSCNViewDelegate {
             self.updateDirectionHaptics(for: guidance)
 
             guard !self.isGuidancePaused else { return }
+            // 検証用：案内先を失った（埋まった・見失った）回数を数える
+            self.noteGuidanceTargetEvent(step.targetEvent)
             self.announceTargetEvent(step.targetEvent)
             // 案内先が変わったことを伝えた直後は、その発話を優先する（次の周期から案内先を読み上げる）
             switch step.targetEvent {
