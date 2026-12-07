@@ -40,6 +40,8 @@ final class ViewController: UIViewController, ARSCNViewDelegate {
     let mapToggleButton = UIButton(type: .system)
     /// メインスレッドで切り替え、描画スレッドが「地図のデータを作るか」の判断に読む
     var isShowingOGMMap = false
+    /// 検証用：誘導を開始した時刻。描画スレッドがこれを見て、その瞬間の OGM を保存する（stateQueue で保護）
+    var ogmCaptureRequestedAt: TimeInterval?
     var viewSize: CGSize = .zero // メインでのみ更新（BGからUIViewを触らない）
     var displayOrientation: UIInterfaceOrientation = .portrait // 同上（画面座標への変換に使う）
 
@@ -255,12 +257,34 @@ final class ViewController: UIViewController, ARSCNViewDelegate {
 
         // ARKit の位置推定の状態（実車での検証用に表示し、不安定が続けば読み上げで伝える）
         let trackingQuality = ARTrackingQuality(frame.camera.trackingState)
+
+        // 検証用：誘導を始めた瞬間の OGM を保存する。案内先が決まった最初の周期（経路も入る）、
+        // 決まらないまま OGMCaptureInfo.waitForTargetSeconds たったらその時点の地図を保存する
+        var ogmCapture: (snapshot: OGMMapView.Snapshot, info: OGMCaptureInfo)?
+        if let requestedAt = stateQueue.sync(execute: { self.ogmCaptureRequestedAt }),
+           step.target != nil || CACurrentMediaTime() - requestedAt >= OGMCaptureInfo.waitForTargetSeconds {
+            stateQueue.sync { self.ogmCaptureRequestedAt = nil }
+            let captureSnapshot = mapSnapshot ?? makeOGMMapSnapshot(cameraTransform: m, plan: plan,
+                                                                    confirmedTracks: step.confirmedTracks,
+                                                                    targetID: step.target?.id)
+            let info = OGMCaptureInfo(date: Date(),
+                                      planStatus: plan.statusText,
+                                      floorY: ogmEngine.floorY,
+                                      targetDistance: guidance?.distance,
+                                      availableSeatCount: step.availableSeatCount,
+                                      personCount: step.currentPersonCount,
+                                      trackingText: trackingQuality.debugText)
+            ogmCapture = (captureSnapshot, info)
+        }
         let planLine = Self.planDebugLine(plan: plan, guidance: guidance) + " | 追跡:" + trackingQuality.debugText
         let statusSummary = "状況確認中\n空席(確定): \(step.availableSeatCount)  人: \(step.currentPersonCount)（最大\(step.maxPersonCount)）\n\(planLine)"
         let trackList = trackListText(confirmedTracks: step.confirmedTracks,
                                       targetID: step.target?.id,
                                       cameraPosition: cameraPosition) + "\n" + planLine
         DispatchQueue.main.async {
+            if let ogmCapture = ogmCapture {
+                OGMCaptureExporter.save(snapshot: ogmCapture.snapshot, info: ogmCapture.info)
+            }
             if self.isGuidancePaused {
                 self.TextView.text = statusSummary
                 self.TextView.accessibilityValue = statusSummary
@@ -390,6 +414,8 @@ final class ViewController: UIViewController, ARSCNViewDelegate {
         // 状況確認で見回している間が候補を集める時間にあたるので、待たずに最も近い空席を選ばせる
         stateQueue.sync {
             seatTracker.requestImmediateSelection()
+            // 検証用：誘導を始めた瞬間の OGM を保存する（OGMCaptureExporter）
+            ogmCaptureRequestedAt = CACurrentMediaTime()
         }
         isGuidancePaused = false
         abortConfirmationDeadline = nil
