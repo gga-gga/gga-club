@@ -19,8 +19,15 @@ import UIKit
 import simd
 
 enum SeatTrackingConfig {
-    /// 新しい観測を既存トラックに対応付ける水平距離[m]。ロングシート1席分（約0.45m）の半分より小さくする
-    static let associationRadius: Float = 0.25
+    /// 新しい観測を既存トラックに対応付ける水平距離[m]。
+    /// 同じ席が2つに分かれて出ることがあったため 0.25 → 0.30 に広げた（ロングシート1席分 約0.45m より小さく保つ）
+    static let associationRadius: Float = 0.30
+    /// 2つのトラックがこの水平距離より近ければ、同じ席が重複したものとみなして1つにまとめる[m]
+    static let duplicateMergeRadius: Float = 0.30
+    /// 座面の中心が「埋まっている」領域に入って見えても、その画素の深度が座面よりこれ以上手前なら、
+    /// 席の手前にいる人や物に隠れているだけとみなして「埋まっている」とは数えない[m]
+    /// （障害物をよけて進むとき、手前の人に席が隠れて「埋まりました」となっていたため）
+    static let occlusionMarginMeters: Float = 0.4
     /// 位置の中央値を取る直近の観測数
     static let positionHistoryCount = 10
     /// 確定の条件：この回数以上、この秒数以上にわたって、この広がり以内で観測されること
@@ -32,9 +39,11 @@ enum SeatTrackingConfig {
     /// 空席らしさのスコア。空席として観測 +1、人・物が重なって観測 -3（埋まった方向に早く反応させる。安全側）
     static let emptyEvidence = 1
     static let occupiedEvidence = -3
-    /// 空席として数える・新しく案内先に選ぶには、スコアがこれ以上必要（安全側：空席の観測が続いてはじめて空席）。
-    /// 一度案内先にした席は、スコアが 0 以下になるまで案内を続ける（前を人が横切っただけで切り替えないため）
+    /// 空席として数える・新しく案内先に選ぶには、スコアがこれ以上必要（安全側：空席の観測が続いてはじめて空席）
     static let emptyScoreThreshold = 3
+    /// 一度案内先にした席は、スコアがこれ以下になるまで案内を続ける。
+    /// 「埋まっている」観測が1回だけ（一瞬の見間違い）では外れず、続けて2回あれば外れる（3 → 0 → -3）
+    static let targetLossScore = -3
     static let scoreMax = 10
     static let scoreMin = -10
     /// この秒数だけ観測（空席・人あり）がなければ忘れる。確定前のものは早めに捨てる
@@ -67,7 +76,7 @@ struct Track {
     /// 空席として数え、案内先の候補にしてよいか（空席の観測が続いている）
     var isEmpty: Bool { emptinessScore >= SeatTrackingConfig.emptyScoreThreshold }
     /// 案内中の席を案内し続けてよいか（埋まった証拠がまだ勝っていない）
-    var isStillEmptyForTarget: Bool { emptinessScore > 0 }
+    var isStillEmptyForTarget: Bool { emptinessScore > SeatTrackingConfig.targetLossScore }
 
     init(label: String, position: simd_float3, now: TimeInterval) {
         self.id = UUID()
@@ -179,22 +188,31 @@ final class SeatTracker {
                    interfaceOrientation: UIInterfaceOrientation,
                    viewportSize: CGSize,
                    now: TimeInterval) {
-        // 1) 埋まっている観測：画面に映っているトラックの座面中心が、埋まっている領域に入っていたら -3
+        // 1) 埋まっている観測：画面に映っているトラックの座面中心が、埋まっている領域に入っていたら -3。
+        //    ただし、席の手前にいる人や物に隠れているだけなら数えない（画面上で重なっても、席の上にいるとは限らない）
         if !occupiedRects.isEmpty {
             for (id, track) in tracks {
                 guard let screenPoint = Self.screenPointIfVisible(track.worldPosition,
                                                                   frame: frame,
                                                                   interfaceOrientation: interfaceOrientation,
                                                                   viewportSize: viewportSize) else { continue }
-                if occupiedRects.contains(where: { $0.contains(screenPoint) }) {
-                    tracks[id]?.applyEvidence(SeatTrackingConfig.occupiedEvidence, now: now)
-                }
+                guard occupiedRects.contains(where: { $0.contains(screenPoint) }) else { continue }
+                if Self.isHiddenBehindSomething(track.worldPosition, frame: frame) { continue }
+                tracks[id]?.applyEvidence(SeatTrackingConfig.occupiedEvidence, now: now)
             }
         }
 
         // 2) 空席の観測：最も近い既存トラックに対応付け、無ければ新しく作る
         var matched = Set<UUID>()
         for (position, isNear) in seatObservations {
+            // 同じフレームで、すでに対応付けたトラックのすぐ近くの観測は、同じ席の重複した検出とみなして捨てる
+            // （1つの椅子に枠が2つ出たときに、席が2つに分かれないように）
+            let duplicatesMatched = matched.contains { id in
+                guard let track = tracks[id] else { return false }
+                return Self.horizontalDistance(track.worldPosition, position) <= SeatTrackingConfig.duplicateMergeRadius
+            }
+            if duplicatesMatched { continue }
+
             let nearest = tracks.values
                 .filter { !matched.contains($0.id) }
                 .map { (id: $0.id, distance: Self.horizontalDistance($0.worldPosition, position)) }
@@ -211,6 +229,85 @@ final class SeatTracker {
                 matched.insert(track.id)
             }
         }
+
+        // 3) 位置が近づいて重複したトラック（同じ席が2つに分かれたもの）を1つにまとめる
+        mergeDuplicateTracks()
+    }
+
+    /// 水平距離が duplicateMergeRadius 以内の2つのトラックを1つにまとめる。
+    /// 残すのは、案内先 → 確定済み → 先に見つけた方、の順。空席らしさは低い方に合わせる（安全側）
+    private func mergeDuplicateTracks() {
+        func priority(_ track: Track) -> (Int, Int, TimeInterval) {
+            (track.id == targetID ? 0 : 1, track.isConfirmed ? 0 : 1, track.firstObservedAt)
+        }
+        var merged = true
+        while merged {
+            merged = false
+            let ordered = tracks.values.sorted { priority($0) < priority($1) }
+            search: for i in 0..<ordered.count {
+                for j in (i + 1)..<ordered.count
+                where Self.horizontalDistance(ordered[i].worldPosition, ordered[j].worldPosition)
+                    <= SeatTrackingConfig.duplicateMergeRadius {
+                    let keepID = ordered[i].id
+                    let removed = ordered[j]
+                    guard var kept = tracks[keepID] else { continue }
+                    kept.emptinessScore = min(kept.emptinessScore, removed.emptinessScore)
+                    kept.isVerifiedNear = kept.isVerifiedNear || removed.isVerifiedNear
+                    kept.isConfirmed = kept.isConfirmed || removed.isConfirmed
+                    kept.observationCount += removed.observationCount
+                    kept.lastEvidenceAt = max(kept.lastEvidenceAt, removed.lastEvidenceAt)
+                    kept.arrivalAnnounced = kept.arrivalAnnounced || removed.arrivalAnnounced
+                    tracks[keepID] = kept
+                    tracks[removed.id] = nil
+                    merged = true
+                    break search
+                }
+            }
+        }
+    }
+
+    /// 座席の位置より手前に別の物（人・荷物など）があって、座面が隠れて見えているか。
+    /// 座面の中心を深度マップに投影し、そこで測った深度が座面までの深度より occlusionMarginMeters 以上手前なら true。
+    /// 深度が取れないときは false（隠れているとは言えないので、これまでどおり「埋まっている」として数える。安全側）
+    private static func isHiddenBehindSomething(_ point: simd_float3, frame: ARFrame) -> Bool {
+        guard let depthData = frame.sceneDepth ?? frame.smoothedSceneDepth else { return false }
+        let cameraPoint = simd_inverse(frame.camera.transform) * simd_float4(point.x, point.y, point.z, 1)
+        let expectedDepth = -cameraPoint.z
+        guard expectedDepth > 0.1 else { return false }
+
+        let depthMap = depthData.depthMap
+        let width = CVPixelBufferGetWidth(depthMap)
+        let height = CVPixelBufferGetHeight(depthMap)
+        let imageW = Float(CVPixelBufferGetWidth(frame.capturedImage))
+        let imageH = Float(CVPixelBufferGetHeight(frame.capturedImage))
+        guard imageW > 0, imageH > 0 else { return false }
+        // 座面の点群を作るときの逆投影（DepthPointCloudExtractor と同じ）の逆向き
+        let intr = frame.camera.intrinsics
+        let sx = Float(width) / imageW
+        let sy = Float(height) / imageH
+        let u = Int((cameraPoint.x / expectedDepth * intr.columns.0.x * sx + intr.columns.2.x * sx).rounded())
+        let v = Int((-cameraPoint.y / expectedDepth * intr.columns.1.y * sy + intr.columns.2.y * sy).rounded())
+        guard u >= 0, u < width, v >= 0, v < height else { return false }
+
+        CVPixelBufferLockBaseAddress(depthMap, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(depthMap, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(depthMap) else { return false }
+        let rowStride = CVPixelBufferGetBytesPerRow(depthMap) / MemoryLayout<Float32>.size
+        let buffer = base.assumingMemoryBound(to: Float32.self)
+
+        // 1画素だけだと端の値に振られるので、周り 5×5 の中央値を使う
+        var samples: [Float] = []
+        for dy in -2...2 {
+            for dx in -2...2 {
+                let x = u + dx, y = v + dy
+                guard x >= 0, x < width, y >= 0, y < height else { continue }
+                let d = buffer[y * rowStride + x]
+                if d.isFinite, d > 0 { samples.append(d) }
+            }
+        }
+        guard !samples.isEmpty else { return false }
+        let measured = samples.sorted()[samples.count / 2]
+        return measured < expectedDepth - SeatTrackingConfig.occlusionMarginMeters
     }
 
     /// 長く観測されていないトラックを忘れる

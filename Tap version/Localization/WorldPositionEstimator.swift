@@ -79,6 +79,8 @@ enum SeatLocalizationConfig {
     static let clearanceBackrestMargin: Float = 0.10
     /// 物が載っているとみなす点の数
     static let maxPointsAboveSeat = 6
+    /// 椅子の BBox が画面の端からこの割合以内にかかっていたら「画面の端で切れている」とみなす
+    static let imageEdgeMargin: CGFloat = 0.02
 
     /// 椅子までの水平距離に応じた、必要な座面の点の数。
     /// 座面が占める画素数は距離の3乗にほぼ反比例するので、同じ割合で減らす
@@ -156,24 +158,28 @@ enum SeatLocalizationFailure {
     case tooSpread(lateral: Float, depth: Float)
     /// ARKit の位置推定が不安定（正常でない）なので推定しない
     case trackingLimited
-    /// 近いのに座面がほとんど見えない（座面が物でふさがれている）
-    case blocked(count: Int, distance: Float)
-    /// 見えた座面が狭すぎる（一部が物で隠れている）。isFar：遠い椅子での判定
-    case tooSmall(lateral: Float, depth: Float, isFar: Bool)
+    /// 近いのに座面がほとんど見えない（座面が物でふさがれている）。
+    /// isUncertain：椅子が画面の端で切れていて、当てにならない判定
+    case blocked(count: Int, distance: Float, isUncertain: Bool)
+    /// 見えた座面が狭すぎる（一部が物で隠れている）。isUncertain：遠い椅子、または画面の端で切れた椅子での判定
+    case tooSmall(lateral: Float, depth: Float, isUncertain: Bool)
     /// 座面の高さがそろっていない（別の物の面が混ざっている）
-    case notFlat(spread: Float, isFar: Bool)
+    case notFlat(spread: Float, isUncertain: Bool)
     /// 座面の上に物が載っている
-    case objectOnSeat(points: Int, isFar: Bool)
+    case objectOnSeat(points: Int, isUncertain: Bool)
 
     /// 座面に物がある（埋まっている）証拠になる失敗か。座席の追跡で「埋まっている」観測として扱う。
-    /// 遠い椅子での「狭い・平らでない・物がある」は、点がまばらで深度もばらつくため、空いていても
-    /// 起きやすい。そこで遠い椅子では「分からない」として扱い、埋まっている証拠にはしない
-    /// （空席の証拠にもしない。近づいたら厳しい判定で確かめる。荷物そのものは物体の検出で別に拾う）
+    /// 次の場合の「ふさがり・狭い・平らでない・物がある」は、空いていても起きやすいので「分からない」として扱い、
+    /// 埋まっている証拠にはしない（空席の証拠にもしない。荷物そのものは物体の検出で別に拾う）：
+    ///  - 遠い椅子：点がまばらで、深度もばらつく。近づいたら厳しい判定で確かめる
+    ///  - 画面の端で切れた椅子：座面の一部しか写らない（障害物をよけて向きを変えたときなどに起きる）
     var indicatesObstruction: Bool {
         switch self {
-        case .blocked: return true
-        case .tooSmall(_, _, let isFar), .notFlat(_, let isFar), .objectOnSeat(_, let isFar): return !isFar
-        case .noFloorEstimate, .noDepth, .tooFewPoints, .tooSpread, .trackingLimited: return false
+        case .blocked(_, _, let isUncertain), .tooSmall(_, _, let isUncertain),
+             .notFlat(_, let isUncertain), .objectOnSeat(_, let isUncertain):
+            return !isUncertain
+        case .noFloorEstimate, .noDepth, .tooFewPoints, .tooSpread, .trackingLimited:
+            return false
         }
     }
 
@@ -186,14 +192,14 @@ enum SeatLocalizationFailure {
             return "点不足(\(count)/\(needed)) \(rejects.debugText)"
         case .tooSpread(let lateral, let depth):
             return String(format: "広がり過大(幅%.2f 奥%.2f)", lateral, depth)
-        case .blocked(let count, let distance):
-            return String(format: "座面ふさがり(%d点 %.1fm)", count, distance)
-        case .tooSmall(let lateral, let depth, let isFar):
-            return String(format: "座面が狭い(幅%.2f 奥%.2f)", lateral, depth) + (isFar ? " 遠いので保留" : "")
-        case .notFlat(let spread, let isFar):
-            return String(format: "座面が平らでない(高さ差%.2f)", spread) + (isFar ? " 遠いので保留" : "")
-        case .objectOnSeat(let points, let isFar):
-            return "座面に物(\(points)点)" + (isFar ? " 遠いので保留" : "")
+        case .blocked(let count, let distance, let isUncertain):
+            return String(format: "座面ふさがり(%d点 %.1fm)", count, distance) + (isUncertain ? " 保留" : "")
+        case .tooSmall(let lateral, let depth, let isUncertain):
+            return String(format: "座面が狭い(幅%.2f 奥%.2f)", lateral, depth) + (isUncertain ? " 保留" : "")
+        case .notFlat(let spread, let isUncertain):
+            return String(format: "座面が平らでない(高さ差%.2f)", spread) + (isUncertain ? " 保留" : "")
+        case .objectOnSeat(let points, let isUncertain):
+            return "座面に物(\(points)点)" + (isUncertain ? " 保留" : "")
         }
     }
 }
@@ -220,6 +226,10 @@ enum WorldPositionEstimator {
 
         // 1) 使う領域：BBox の横方向中央（Vision座標）→ native座標。person の BBox も native座標にしておく
         let r = det.normalizedRect
+        // 椅子が画面の端で切れているか（座面の一部しか写らないので、狭い・ふさがりの判定が当てにならない）
+        let edgeMargin = SeatLocalizationConfig.imageEdgeMargin
+        let touchesImageEdge = r.minX < edgeMargin || r.maxX > 1 - edgeMargin
+            || r.minY < edgeMargin || r.maxY > 1 - edgeMargin
         let centralWidth = r.width * SeatLocalizationConfig.centralWidthFraction
         let central = CGRect(x: r.midX - centralWidth / 2, y: r.minY, width: centralWidth, height: r.height)
         let region = ImageCoordinates.nativeRect(fromVision: central, orientation: det.imageOrientation)
@@ -398,7 +408,8 @@ enum WorldPositionEstimator {
             if validDepths.count >= neededPoints {
                 let chairDistance = median(validDepths)
                 if chairDistance <= SeatLocalizationConfig.blockedIfFewPointsWithin {
-                    return .failed(.blocked(count: candidatePoints.count, distance: chairDistance))
+                    return .failed(.blocked(count: candidatePoints.count, distance: chairDistance,
+                                            isUncertain: touchesImageEdge))
                 }
             }
             return .failed(.tooFewPoints(count: candidatePoints.count, needed: neededPoints, rejects: rejects))
@@ -421,14 +432,14 @@ enum WorldPositionEstimator {
         let minLateral = isFar ? SeatLocalizationConfig.minSurfaceLateralExtentFar : SeatLocalizationConfig.minSurfaceLateralExtent
         let minDepth = isFar ? SeatLocalizationConfig.minSurfaceDepthExtentFar : SeatLocalizationConfig.minSurfaceDepthExtent
         guard lateralExtent >= minLateral, depthExtent >= minDepth else {
-            return .failed(.tooSmall(lateral: lateralExtent, depth: depthExtent, isFar: isFar))
+            return .failed(.tooSmall(lateral: lateralExtent, depth: depthExtent, isUncertain: isFar || touchesImageEdge))
         }
 
         // 安全側の判定2：座面の高さがそろっていない（別の物の面が混ざっている）。遠い椅子は少し緩める
         let heightSpread = percentileRange(surfacePoints.map { $0.y })
         let maxSpread = isFar ? SeatLocalizationConfig.maxSurfaceHeightSpreadFar : SeatLocalizationConfig.maxSurfaceHeightSpread
         guard heightSpread <= maxSpread else {
-            return .failed(.notFlat(spread: heightSpread, isFar: isFar))
+            return .failed(.notFlat(spread: heightSpread, isUncertain: isFar || touchesImageEdge))
         }
 
         let seatCenter = simd_float3(median(surfacePoints.map { $0.x }),
@@ -446,7 +457,7 @@ enum WorldPositionEstimator {
             return simd_dot(offset, forwardH) <= SeatLocalizationConfig.clearanceBackrestMargin
         }.count
         guard pointsOnSeat < SeatLocalizationConfig.maxPointsAboveSeat else {
-            return .failed(.objectOnSeat(points: pointsOnSeat, isFar: isFar))
+            return .failed(.objectOnSeat(points: pointsOnSeat, isUncertain: isFar || touchesImageEdge))
         }
 
         // デバッグ表示用の画面座標
