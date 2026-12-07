@@ -174,6 +174,7 @@ extension ViewController {
         guard !speechOutput.isBusy else { return }
 
         lastTrackingUnstableNoticeAt = now
+        isSpeakingGuidanceLine = false
         speechOutput.speakWithSFX(speechOutput.makeUtterance("周囲の認識が不安定です。ゆっくり動いてください。"))
     }
 

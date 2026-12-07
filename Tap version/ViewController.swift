@@ -74,6 +74,10 @@ final class ViewController: UIViewController, ARSCNViewDelegate {
     var latestGuidance: TargetGuidance?
     // 次の方向の案内を、丁寧な言い方（初回の言い方）にするか。2回目以降は短い言い方にする
     var needsFullGuidanceSentence = true
+    // 案内の段階：向きを変えている途中か、向きが合って進んでいるか（ViewController+Speech の「向きを合わせてから進む」）
+    var guidanceStep: GuidanceStep = .turning
+    // いま話しているのが方向の案内か（向きが合ったなどの短い知らせは、方向の案内にだけ割り込む）
+    var isSpeakingGuidanceLine = false
     // 誘導中の中断の確認：この時刻までにもう一度3回タップされたら中断する（ViewController+BackTap）
     var abortConfirmationDeadline: TimeInterval?
     // 到着後、「終了／続ける」の背面タップを待っているとき true
@@ -322,7 +326,11 @@ final class ViewController: UIViewController, ARSCNViewDelegate {
             // 案内先が変わったことを伝えた直後は、その発話を優先する（次の周期から案内先を読み上げる）
             switch step.targetEvent {
             case .unchanged, .selected:
-                if let guidance { self.speak(guidance: guidance) }
+                if let guidance {
+                    // 向きが合った・外れたら、まずそれを伝える（向きを合わせてから進む案内）
+                    self.updateGuidanceStep(for: guidance)
+                    self.speak(guidance: guidance)
+                }
             case .switched, .lost:
                 break
             }
@@ -399,8 +407,9 @@ final class ViewController: UIViewController, ARSCNViewDelegate {
     /// 到着時に「続ける」を選んだ
     func continueAfterArrival() {
         isAwaitingArrivalDecision = false
-        // 到着のあと案内を続けるときは、次の方向の案内を丁寧な言い方に戻す
+        // 到着のあと案内を続けるときは、次の方向の案内を丁寧な言い方に戻し、向きを合わせるところから始める
         needsFullGuidanceSentence = true
+        guidanceStep = .turning
         arrivalGuideRepeatTimer?.invalidate()
         arrivalGuideRepeatTimer = nil
     }
@@ -430,8 +439,9 @@ final class ViewController: UIViewController, ARSCNViewDelegate {
 
     /// 誘導を開始する（状況確認の結果の後、背面タップ3回）
     func startGuidance() {
-        // 誘導の最初の方向の案内は、丁寧な言い方にする
+        // 誘導の最初の方向の案内は、丁寧な言い方にし、向きを合わせるところから始める
         needsFullGuidanceSentence = true
+        guidanceStep = .turning
         // 状況確認で見回している間が候補を集める時間にあたるので、待たずに最も近い空席を選ばせる
         stateQueue.sync {
             seatTracker.requestImmediateSelection()

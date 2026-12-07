@@ -30,6 +30,8 @@ extension ViewController {
                            volume: Float = 1.0,
                            soundEffect: Bool = true) {
         speechOutput.stop()
+        // 方向の案内ではない大事な案内なので、向きが合ったなどの短い知らせでは割り込ませない
+        isSpeakingGuidanceLine = false
         let utt = speechOutput.makeUtterance(text, rate: rate, pitch: pitch, volume: volume)
         if soundEffect {
             speechOutput.speakWithSFX(utt)
@@ -56,6 +58,7 @@ extension ViewController {
         }
         let short = !needsFullGuidanceSentence
         speechOutput.speak(speechOutput.makeUtterance(guidanceSentence(for: guidance, short: short)))
+        isSpeakingGuidanceLine = true
         needsFullGuidanceSentence = false
     }
 
@@ -65,29 +68,89 @@ extension ViewController {
         if let guidance = latestGuidance {
             // 利用者が自分から確かめたい場面なので、丁寧な言い方で答える
             speechOutput.speak(speechOutput.makeUtterance(guidanceSentence(for: guidance, short: false)))
+            isSpeakingGuidanceLine = true
         } else {
+            isSpeakingGuidanceLine = false
             speechOutput.speak(speechOutput.makeUtterance("案内できる空席を探しています。"))
         }
     }
 
-    /// 案内の読み上げ文。後ろ（90°以上）のときは振動を止めているので、言葉で後ろだと伝える
-    ///  - 経路あり（丁寧）：「11時方向へ進んでください、空席まで残り2.3メートル」（振動と同じ、進む方向）
-    ///  - 経路あり（短い）：「11時方向、残り2.3メートル」
-    ///  - 経路なし：「空席、1時方向、残り2.3メートル」（空席そのものの方向。短い形も同じ）
+    // MARK: - 向きを合わせてから進む（GuidanceStep はファイルの最後）
+    //
+    //  「11時方向」と言われて向きを変えても、ぴったりは合わせにくく、少しずれたまま進んでしまう。
+    //  するとまた方向の案内が変わり、進路がどんどん変わっていた。そこで案内を2つの段階に分ける：
+    //   1. 向きを変える（turning）：まだ向きが合っていない。「左へ」「少し右へ」と、向きを変える側だけを言う
+    //   2. 進む（walking）：向きが合った（±12°以内）。合った瞬間に「正面です。そのまま進んでください。」と言い、
+    //      そのあとは「まっすぐ、残り2.3メートル」。少しずれたら（12〜25°）「少し左、残り…」と小さく直す
+    //   進んでいる途中で大きくずれたら（25°超）、「止まってください。左へ向きを変えてください。」と言って 1 に戻る
+    //  合う・外れるの境目を別にしてある（12° と 25°）のは、境目付近で段階が細かく切り替わらないようにするため。
+
+    /// 向きが合ったとみなす角度[deg]（これ以内になったら進む段階へ）
+    static let guidanceAlignEnterDeg: Float = 12
+    /// 進んでいる途中で、これを超えてずれたら向きを変える段階へ戻す[deg]
+    static let guidanceAlignExitDeg: Float = 25
+
+    /// 方向と距離の案内を出す前に毎回呼ぶ。段階を更新し、切り替わったらすぐに伝える
+    func updateGuidanceStep(for guidance: TargetGuidance) {
+        if isFinishingNavigation || isAwaitingArrivalDecision || isGuidancePaused { return }
+        let absYaw = abs(guidance.yawDeg)
+        switch guidanceStep {
+        case .turning:
+            guard absYaw <= Self.guidanceAlignEnterDeg else { return }
+            guidanceStep = .walking
+            speakGuidanceTransition("正面です。そのまま進んでください。")
+        case .walking:
+            guard absYaw > Self.guidanceAlignExitDeg else { return }
+            guidanceStep = .turning
+            let side = Self.sidePhrase(guidance.yawDeg)
+            speakGuidanceTransition(guidance.isBehind
+                                    ? "止まってください。後ろです。\(side)へ向きを変えてください。"
+                                    : "止まってください。\(side)へ向きを変えてください。")
+        }
+    }
+
+    /// 段階が切り替わったことを、すぐに伝える。方向の案内を話している途中なら止めて話すが、
+    /// 誘導開始や「空席が埋まりました」など、ほかの大事な案内の途中なら割り込まない（次の案内で伝わる）
+    private func speakGuidanceTransition(_ text: String) {
+        guard !speechOutput.isBusy || isSpeakingGuidanceLine else { return }
+        speechOutput.stop()
+        speechOutput.speak(speechOutput.makeUtterance(text))
+        isSpeakingGuidanceLine = true
+    }
+
+    private static func sidePhrase(_ yawDeg: Float) -> String {
+        yawDeg > 0 ? "右" : "左"
+    }
+
+    /// 案内の読み上げ文（段階によって変わる）。後ろ（90°以上）のときは振動を止めているので、言葉で後ろだと伝える
+    ///  向きを変える段階：
+    ///   - 丁寧：「11時方向です。左へ向きを変えてください。」（30°未満は「少し左へ向きを変えてください。」）
+    ///   - 短い：「左へ」「少し左へ」
+    ///  進む段階：
+    ///   - 丁寧：「そのまま進んでください、空席まで残り2.3メートル」
+    ///   - 短い：「まっすぐ、残り2.3メートル」。少しずれていたら「少し左、残り2.3メートル」
     /// - Parameter short: 2回目以降の短い言い方にするか
     private func guidanceSentence(for guidance: TargetGuidance, short: Bool) -> String {
-        let direction = GuidanceMath.directionPhrase(fromYawDeg: guidance.yawDeg) ?? ""
+        let absYaw = abs(guidance.yawDeg)
+        let side = Self.sidePhrase(guidance.yawDeg)
         let distance = GuidanceMath.distancePhrase(fromMeters: guidance.distance)
 
-        if guidance.followsPath {
-            let behind = guidance.isBehind ? "後ろです、" : ""
-            if short {
-                return "\(behind)\(direction)、\(distance)"
+        switch guidanceStep {
+        case .turning:
+            if guidance.isBehind {
+                return short ? "後ろです、\(side)へ" : "後ろです。\(side)へ、ゆっくり向きを変えてください。"
             }
-            return "\(behind)\(direction)へ進んでください、空席まで\(distance)"
+            if absYaw < 30 {
+                return short ? "少し\(side)へ" : "少し\(side)へ向きを変えてください。"
+            }
+            let direction = GuidanceMath.directionPhrase(fromYawDeg: guidance.yawDeg) ?? ""
+            return short ? "\(side)へ" : "\(direction)です。\(side)へ向きを変えてください。"
+        case .walking:
+            if absYaw <= Self.guidanceAlignEnterDeg {
+                return short ? "まっすぐ、\(distance)" : "そのまま進んでください、空席まで\(distance)"
+            }
+            return short ? "少し\(side)、\(distance)" : "少し\(side)へ寄りながら進んでください、空席まで\(distance)"
         }
-        let head = guidance.isBehind ? "空席は後ろです" : "空席"
-        return "\(head)、\(direction)、\(distance)"
     }
 
     /// 誘導開始の案内（背面タップへの応答なので効果音なし）。言い終わってから方向の案内が始まる。
@@ -103,8 +166,9 @@ extension ViewController {
         let text: String
         switch event {
         case .switched(let reason, _):
-            // 案内先が変わったので、次の方向の案内は丁寧な言い方に戻す
+            // 案内先が変わったので、次の方向の案内は丁寧な言い方に戻し、向きを合わせるところからやり直す
             needsFullGuidanceSentence = true
+            guidanceStep = .turning
             text = "\(targetLossPhrase(reason))別の空席を案内します。"
         case .lost(let reason):
             text = targetLossPhrase(reason)
@@ -148,4 +212,12 @@ extension ViewController {
         // ただちに読み上げを止める（キューと、効果音のあとに予約された発話も含めて）
         speechOutput.stop()
     }
+}
+
+/// 方向の案内の段階（「向きを合わせてから進む」。ViewController+Speech の説明を参照）
+enum GuidanceStep {
+    /// 向きを変えている途中（まだ向きが合っていない）
+    case turning
+    /// 向きが合って、進んでいる
+    case walking
 }
