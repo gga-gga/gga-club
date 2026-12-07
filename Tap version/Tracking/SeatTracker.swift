@@ -27,9 +27,12 @@ enum SeatTrackingConfig {
     static let confirmationMinObservations = 3
     static let confirmationMinDuration: TimeInterval = 1.0
     static let confirmationMaxSpread: Float = 0.2
-    /// 空席らしさのスコア。空席として観測 +1、人が重なって観測 -2（埋まった方向に早く反応させる）
+    /// 空席らしさのスコア。空席として観測 +1、人・物が重なって観測 -3（埋まった方向に早く反応させる。安全側）
     static let emptyEvidence = 1
-    static let occupiedEvidence = -2
+    static let occupiedEvidence = -3
+    /// 空席として数える・新しく案内先に選ぶには、スコアがこれ以上必要（安全側：空席の観測が続いてはじめて空席）。
+    /// 一度案内先にした席は、スコアが 0 以下になるまで案内を続ける（前を人が横切っただけで切り替えないため）
+    static let emptyScoreThreshold = 3
     static let scoreMax = 10
     static let scoreMin = -10
     /// この秒数だけ観測（空席・人あり）がなければ忘れる。確定前のものは早めに捨てる
@@ -55,7 +58,10 @@ struct Track {
     var emptinessScore: Int
     var arrivalAnnounced = false
 
-    var isEmpty: Bool { emptinessScore > 0 }
+    /// 空席として数え、案内先の候補にしてよいか（空席の観測が続いている）
+    var isEmpty: Bool { emptinessScore >= SeatTrackingConfig.emptyScoreThreshold }
+    /// 案内中の席を案内し続けてよいか（埋まった証拠がまだ勝っていない）
+    var isStillEmptyForTarget: Bool { emptinessScore > 0 }
 
     init(label: String, position: simd_float3, now: TimeInterval) {
         self.id = UUID()
@@ -150,25 +156,26 @@ final class SeatTracker {
         selectsImmediately = true
     }
 
-    /// 1回の推論結果を取り込む。座面の位置と person の BBox は、どちらも同じフレームのもの
+    /// 1回の推論結果を取り込む。座面の位置と「埋まっている」領域は、どちらも同じフレームのもの
     /// - Parameters:
     ///   - seatPositions: 空席として検出され、座面の位置が推定できたもの
-    ///   - personRects: 同じフレームの person の BBox（画面座標）
+    ///   - occupiedRects: 同じフレームで「埋まっている」と見た領域（画面座標）。
+    ///     person・荷物などの BBox、荷物が載った椅子・座面に物があると判定した椅子の BBox
     func integrate(seatPositions: [simd_float3],
-                   personRects: [CGRect],
+                   occupiedRects: [CGRect],
                    label: String,
                    frame: ARFrame,
                    interfaceOrientation: UIInterfaceOrientation,
                    viewportSize: CGSize,
                    now: TimeInterval) {
-        // 1) 人がいる観測：画面に映っているトラックの座面中心が person の BBox に入っていたら -2
-        if !personRects.isEmpty {
+        // 1) 埋まっている観測：画面に映っているトラックの座面中心が、埋まっている領域に入っていたら -3
+        if !occupiedRects.isEmpty {
             for (id, track) in tracks {
                 guard let screenPoint = Self.screenPointIfVisible(track.worldPosition,
                                                                   frame: frame,
                                                                   interfaceOrientation: interfaceOrientation,
                                                                   viewportSize: viewportSize) else { continue }
-                if personRects.contains(where: { $0.contains(screenPoint) }) {
+                if occupiedRects.contains(where: { $0.contains(screenPoint) }) {
                     tracks[id]?.applyEvidence(SeatTrackingConfig.occupiedEvidence, now: now)
                 }
             }
@@ -209,7 +216,7 @@ final class SeatTracker {
         guard let id = targetID else {
             return selectReplacement(lossReason: nil, cameraPosition: cameraPosition, now: now)
         }
-        if let current = tracks[id], current.isEmpty { return .unchanged }
+        if let current = tracks[id], current.isStillEmptyForTarget { return .unchanged }
 
         // 案内先を失った：忘れた（prune で消えた）か、埋まった（スコアが0以下）か
         let reason: TargetLossReason = tracks[id] == nil ? .lostSight : .occupied

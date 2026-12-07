@@ -97,7 +97,16 @@ extension ViewController {
         // 座席トラックへの取り込みも同じフレームで行う（座面に人が重なったかの判定に、
         // このフレームの person の BBox が必要なため）。空席が無くても person の観測は取り込む
         let seatPositions = seatCandidates.compactMap { $0.placement?.worldPosition }
-        let personRects = result.persons.map { $0.screenRect }
+        // 「埋まっている」観測：人・荷物などの BBox、荷物が載った椅子、座面に物があると判定した椅子。
+        // 追跡中の座席の中心がこのどれかに入って見えたら、その席は埋まっている方向にスコアを下げる（安全側）
+        let obstructedChairRects = emptyChairs.filter { chair in
+            if case .failed(let failure)? = chair.localization { return failure.indicatesObstruction }
+            return false
+        }.map { $0.screenRect }
+        let occupiedRects = result.persons.map { $0.screenRect }
+            + result.obstacles.map { $0.screenRect }
+            + result.blockedChairs.map { $0.screenRect }
+            + obstructedChairRects
         stateQueue.sync {
             self.lastPersonCount = result.personCount
             if self.isSituationCheckInProgress {
@@ -107,7 +116,7 @@ extension ViewController {
             // （人が重なったかの判定も、ずれた位置で座席を画面に投影することになるため）
             guard isTrackingNormal else { return }
             self.seatTracker.integrate(seatPositions: seatPositions,
-                                       personRects: personRects,
+                                       occupiedRects: occupiedRects,
                                        label: "chair",
                                        frame: frame,
                                        interfaceOrientation: orientationForDisplay,
@@ -115,7 +124,7 @@ extension ViewController {
                                        now: now)
         }
 
-        guard !emptyChairs.isEmpty else {
+        guard !emptyChairs.isEmpty || !result.blockedChairs.isEmpty else {
             // 検出が無いときはBBOXを全部消す
             DispatchQueue.main.async { [weak self] in
                 self?.debugTextView.text = ""
@@ -139,7 +148,8 @@ extension ViewController {
             case nil:
                 return head
             }
-        }.joined(separator: "\n")
+        } + result.blockedChairs.prefix(1).map { "\($0.label) - \(Int($0.confidence * 100))% | ✕荷物が載っている" }
+        let debugText = lines.joined(separator: "\n")
         // 緑の小さい点＝座面と判定した点（間引き済み）、赤の輪＝推定した座面の中心
         // （正しければ緑は座面の上だけに乗り、赤はその中央に来る）
         let markers = emptyChairs.compactMap { $0.placement }.flatMap { placement -> [BoundingBoxOverlayView.Marker] in
@@ -147,11 +157,13 @@ extension ViewController {
                 BoundingBoxOverlayView.Marker(point: $0, color: .systemGreen, radius: 2)
             } + [BoundingBoxOverlayView.Marker(point: placement.centerScreenPoint, color: .systemRed, radius: 8)]
         }
-        // 黄色の枠＝空席候補（座面を確認できた）、灰色の枠＝人とは重なっていないが座面を確認できない
+        // 黄色の枠＝空席候補（座面を確認できた）、灰色の枠＝人とは重なっていないが座面を確認できない、
+        // または荷物などが載っている
         let candidateRects = seatCandidates.map { $0.screenRect }
         let unconfirmedRects = emptyChairs.filter { $0.placement == nil }.map { $0.screenRect }
+            + result.blockedChairs.map { $0.screenRect }
         DispatchQueue.main.async {
-            self.debugTextView.text = lines
+            self.debugTextView.text = debugText
             // このフレームで検出した BBOX を画面に反映
             self.bboxOverlay.show(candidateRects, dimmedRects: unconfirmedRects, markers: markers)
         }

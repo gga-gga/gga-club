@@ -13,21 +13,32 @@ import Vision
 
 /// 1回の推論結果を画面座標の Detection に変換したもの
 struct SeatDetectionResult {
-    /// person と重なっていない chair（空席候補）。信頼度の高い順
+    /// person とも荷物とも重なっていない chair（空席候補）。信頼度の高い順
     let emptyChairs: [Detection]
     /// 同じフレームの person（座面推定で重なる画素を除外するのに使う）
     let persons: [Detection]
+    /// 同じフレームの荷物など（鞄・リュック・スーツケースなど。座席の追跡で「埋まっている」観測に使う）
+    let obstacles: [Detection]
+    /// 荷物などが載っていて空席にしなかった chair
+    let blockedChairs: [Detection]
     var personCount: Int { persons.count }
 }
 
 final class SeatDetector {
     // ======= 検出対象/しきい値 =======
     let allowedLabels: Set<String> = ["person", "chair"]     // ← モデルの identifier に合わせて
+    /// 椅子の上に置かれていたら空席にしない物（YOLO の COCO のクラス名）。安全側に倒すため、
+    /// 人や椅子より低い信頼度でも拾う
+    let obstacleLabels: Set<String> = ["backpack", "handbag", "suitcase", "umbrella", "laptop", "book",
+                                       "bottle", "cup", "teddy bear", "dog", "cat"]
+    let obstacleMinConfidence: VNConfidence = 0.40
+    /// 荷物などの BBox のうち、椅子の BBox の中に入っている割合がこれ以上なら「椅子の上にある」とみなす（仮値・要実測）
+    let obstacleInsideChairThreshold: CGFloat = 0.5
     // chair の BBox の面積のうち、person の BBox に覆われている割合がこれ以上なら「occupied」とみなす（仮値・要実測）。
     // 以前の IoU は、座った人の BBox が椅子より大きいと和集合が大きくなって値が小さく出てしまい、
     // 人が座っていても空席と判定することがあった
     let personChairCoverageThreshold: CGFloat = 0.3
-    let minConfidence: VNConfidence = 0.80      // 信頼度しきい値
+    let minConfidence: VNConfidence = 0.80      // 信頼度しきい値（person・chair）
 
     private let request: VNCoreMLRequest
 
@@ -64,9 +75,15 @@ final class SeatDetector {
         var detections: [Detection] = []
 
         for obs in observations {
-            guard let top = obs.labels.first,
-                  top.confidence >= minConfidence else { continue }
-            guard allowedLabels.contains(top.identifier) else { continue }
+            guard let top = obs.labels.first else { continue }
+            // person・chair は高い信頼度、荷物などは低めの信頼度でも拾う（見落とすと物の載った席へ案内してしまう）
+            if allowedLabels.contains(top.identifier) {
+                guard top.confidence >= minConfidence else { continue }
+            } else if obstacleLabels.contains(top.identifier) {
+                guard top.confidence >= obstacleMinConfidence else { continue }
+            } else {
+                continue
+            }
 
             // Vision正規化BBox → 画面座標。aspect-fill による左右の切り取りも displayTransform で反映する
             let bb = obs.boundingBox
@@ -93,13 +110,26 @@ final class SeatDetector {
 
         let chairDetections  = detections.filter { $0.label == "chair" }
         let personDetections = detections.filter { $0.label == "person" }
+        let obstacleDetections = detections.filter { obstacleLabels.contains($0.label) }
 
-        // person と重なっていない chair だけ「空席」として残す（高信頼順）
-        let emptyChairs = chairDetections
-            .filter { !isChairOccupied($0, persons: personDetections) }
+        // person と重なっていない chair のうち、荷物などが載っていないものだけ「空席」として残す（高信頼順）
+        let notOccupied = chairDetections.filter { !isChairOccupied($0, persons: personDetections) }
+        let blockedChairs = notOccupied.filter { hasObstacle(on: $0, obstacles: obstacleDetections) }
+        let emptyChairs = notOccupied
+            .filter { !hasObstacle(on: $0, obstacles: obstacleDetections) }
             .sorted { $0.confidence > $1.confidence }
 
-        return SeatDetectionResult(emptyChairs: emptyChairs, persons: personDetections)
+        return SeatDetectionResult(emptyChairs: emptyChairs,
+                                   persons: personDetections,
+                                   obstacles: obstacleDetections,
+                                   blockedChairs: blockedChairs)
+    }
+
+    /// 荷物などの BBox の大部分が chair の BBox の中にあれば「椅子の上に物がある」とみなす
+    private func hasObstacle(on chair: Detection, obstacles: [Detection]) -> Bool {
+        obstacles.contains { obstacle in
+            BoundingBoxMath.coverage(of: obstacle.screenRect, by: chair.screenRect) >= obstacleInsideChairThreshold
+        }
     }
 
     /// chair のBBOXに person が重なっていたら「埋まっている」とみなす
