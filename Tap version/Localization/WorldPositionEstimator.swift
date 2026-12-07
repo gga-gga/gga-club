@@ -18,7 +18,8 @@
 //    そこで (a) 必要な点の数を距離に応じて減らし、(b) 信頼度「高」の点だけで足りないときは
 //    「中」の点も使う。高さ・法線・広がりの条件は変えない（座面らしさの判定は緩めない）。
 //    足りなかったときは、どの条件で画素が落ちたかをデバッグ表示に出す。
-//    → 椅子の上に物が置かれていても空席と判定されたため、(a)(b) は既定で止めている（下の安全側の判定）。
+//    → (a)(b) は遠い椅子（2.0mより遠い）だけに使う。遠い椅子は「仮の空席」として案内し、近づいたら
+//      近い椅子用の厳しい判定でもう一度確かめる（座席の追跡で、近くで確かめるまで空席らしさに上限を付ける）。
 //
 //  安全側の判定（座面の上に物があっても空席と判定していたため追加）：
 //    「座面が見えた」だけでなく「座面の上に何も無いことを確かめられた」ときだけ空席にする。
@@ -47,21 +48,29 @@ enum SeatLocalizationConfig {
     static let nearDistanceMeters: Float = 2.0
     /// 遠い椅子でも最低限これだけの点は要求する（仮値・要実測）
     static let minSurfacePointsFar = 8
-    /// 信頼度「高」の点だけで足りないとき、「中」の点も使うか。
-    /// false にすると以前と同じ（「高」だけ）になる
-    /// 安全側に倒すため止めている（物が載った座面の端の点を拾いやすくなるため）
-    static let allowsMediumConfidenceFallback = false
-    /// 遠い椅子で必要な点の数を減らすか。安全側に倒すため止めている（どの距離でも minSurfacePoints を要求する）
-    static let scalesRequiredPointsWithDistance = false
+    /// 遠い椅子（nearDistanceMeters より遠い）で、信頼度「高」の点だけで足りないとき「中」の点も使うか。
+    /// 近い椅子では使わない（近ければ「高」の点が十分取れるはずで、取れないのは何かがあるため）
+    static let allowsMediumConfidenceFallback = true
+    /// 遠い椅子で必要な点の数を減らすか（近い椅子は常に minSurfacePoints）
+    static let scalesRequiredPointsWithDistance = true
 
     // ---- 安全側の判定（すべて仮値・要実測）----
-    /// これより近いのに座面の点が足りなければ、座面が物でふさがれているとみなす[m]
-    static let blockedIfFewPointsWithin: Float = 2.5
+    // 遠い椅子は判定を少し緩めて「空いていそうな席」として案内できるようにし、近づいたら（nearDistanceMeters 以内）
+    // 厳しい判定でもう一度確かめる。近くで確かめるまでは、座席の追跡で空席らしさのスコアに上限を付けるので、
+    // 近くで物が見つかればすぐに案内先から外れる（SeatTracker の isVerifiedNear）
+    /// これより近いのに座面の点が足りなければ、座面が物でふさがれているとみなす[m]。
+    /// 空いた座面なら確実に点が取れる距離にする（遠めにすると、空いた遠い席まで「ふさがり」になる）
+    static let blockedIfFewPointsWithin: Float = 1.8
     /// 見えた座面がこれより狭ければ、一部が物で隠れているとみなす[m]（10〜90パーセンタイル範囲）
     static let minSurfaceLateralExtent: Float = 0.20
     static let minSurfaceDepthExtent: Float = 0.15
+    /// 遠い椅子での同じ判定（点がまばらで狭く出やすいため少し緩める）
+    static let minSurfaceLateralExtentFar: Float = 0.15
+    static let minSurfaceDepthExtentFar: Float = 0.10
     /// 座面の点の高さの広がり（10〜90パーセンタイル範囲）がこれを超えたら、別の物の面が混ざっているとみなす[m]
     static let maxSurfaceHeightSpread: Float = 0.05
+    /// 遠い椅子での同じ判定（遠いほど深度のばらつきが大きいため少し緩める）
+    static let maxSurfaceHeightSpreadFar: Float = 0.08
     /// 座面の中心からこの水平半径・座面からこの高さの範囲に点があれば、物が載っているとみなす
     static let clearanceRadius: Float = 0.18
     static let clearanceMinHeight: Float = 0.05
@@ -106,6 +115,9 @@ struct SeatPlacement {
     /// デバッグ表示用：座面中心と座面の点（間引き済み）の画面座標
     let centerScreenPoint: CGPoint
     let surfaceScreenPoints: [CGPoint]
+
+    /// 近くで（厳しい判定で）確かめた座面か。遠い椅子の座面は、近づいて確かめるまで仮の空席として扱う
+    var isNear: Bool { horizontalDistance <= SeatLocalizationConfig.nearDistanceMeters }
 
     /// カメラからの水平距離[m]（高さの差は無視）
     var horizontalDistance: Float {
@@ -365,14 +377,16 @@ enum WorldPositionEstimator {
             simd_length(simd_float2($0.x - cameraPosition.x, $0.z - cameraPosition.z))
         })
         let neededPoints = SeatLocalizationConfig.requiredSurfacePoints(atDistance: candidateDistance)
+        let isFar = (candidateDistance ?? 0) > SeatLocalizationConfig.nearDistanceMeters
 
-        // 信頼度「高」だけで足りればそれを使い、足りなければ「中」も合わせて使う
+        // 信頼度「高」だけで足りればそれを使い、足りなければ（遠い椅子に限り）「中」も合わせて使う
         let surfacePoints: [simd_float3]
         let usedMediumConfidence: Bool
         if highPoints.count >= neededPoints {
             surfacePoints = highPoints
             usedMediumConfidence = false
-        } else if candidatePoints.count >= neededPoints {
+        } else if isFar, SeatLocalizationConfig.allowsMediumConfidenceFallback,
+                  candidatePoints.count >= neededPoints {
             surfacePoints = candidatePoints
             usedMediumConfidence = true
         } else {
@@ -399,15 +413,17 @@ enum WorldPositionEstimator {
             return .failed(.tooSpread(lateral: lateralExtent, depth: depthExtent))
         }
 
-        // 安全側の判定1：見えた座面が狭すぎる（一部が物で隠れている）
-        guard lateralExtent >= SeatLocalizationConfig.minSurfaceLateralExtent,
-              depthExtent >= SeatLocalizationConfig.minSurfaceDepthExtent else {
+        // 安全側の判定1：見えた座面が狭すぎる（一部が物で隠れている）。遠い椅子は少し緩める
+        let minLateral = isFar ? SeatLocalizationConfig.minSurfaceLateralExtentFar : SeatLocalizationConfig.minSurfaceLateralExtent
+        let minDepth = isFar ? SeatLocalizationConfig.minSurfaceDepthExtentFar : SeatLocalizationConfig.minSurfaceDepthExtent
+        guard lateralExtent >= minLateral, depthExtent >= minDepth else {
             return .failed(.tooSmall(lateral: lateralExtent, depth: depthExtent))
         }
 
-        // 安全側の判定2：座面の高さがそろっていない（別の物の面が混ざっている）
+        // 安全側の判定2：座面の高さがそろっていない（別の物の面が混ざっている）。遠い椅子は少し緩める
         let heightSpread = percentileRange(surfacePoints.map { $0.y })
-        guard heightSpread <= SeatLocalizationConfig.maxSurfaceHeightSpread else {
+        let maxSpread = isFar ? SeatLocalizationConfig.maxSurfaceHeightSpreadFar : SeatLocalizationConfig.maxSurfaceHeightSpread
+        guard heightSpread <= maxSpread else {
             return .failed(.notFlat(spread: heightSpread))
         }
 

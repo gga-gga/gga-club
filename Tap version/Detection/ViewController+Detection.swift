@@ -96,7 +96,11 @@ extension ViewController {
 
         // 座席トラックへの取り込みも同じフレームで行う（座面に人が重なったかの判定に、
         // このフレームの person の BBox が必要なため）。空席が無くても person の観測は取り込む
-        let seatPositions = seatCandidates.compactMap { $0.placement?.worldPosition }
+        // 遠い椅子（isNear が false）は「仮の空席」。近づいて厳しい判定で確かめるまで、追跡側で空席らしさを抑える
+        let seatObservations = seatCandidates.compactMap { chair -> (position: simd_float3, isNear: Bool)? in
+            guard let placement = chair.placement else { return nil }
+            return (placement.worldPosition, placement.isNear)
+        }
         // 「埋まっている」観測：人・荷物などの BBox、荷物が載った椅子、座面に物があると判定した椅子。
         // 追跡中の座席の中心がこのどれかに入って見えたら、その席は埋まっている方向にスコアを下げる（安全側）
         let obstructedChairRects = emptyChairs.filter { chair in
@@ -115,7 +119,7 @@ extension ViewController {
             // 位置推定が不安定な間は、座席の追跡にも取り込まない
             // （人が重なったかの判定も、ずれた位置で座席を画面に投影することになるため）
             guard isTrackingNormal else { return }
-            self.seatTracker.integrate(seatPositions: seatPositions,
+            self.seatTracker.integrate(seatObservations: seatObservations,
                                        occupiedRects: occupiedRects,
                                        label: "chair",
                                        frame: frame,

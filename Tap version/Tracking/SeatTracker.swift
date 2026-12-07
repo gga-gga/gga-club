@@ -57,6 +57,10 @@ struct Track {
     var isConfirmed = false
     var emptinessScore: Int
     var arrivalAnnounced = false
+    /// 近く（SeatLocalizationConfig.nearDistanceMeters 以内）で、厳しい判定の空席として観測されたことがあるか。
+    /// まだなら遠くから見ただけの「仮の空席」なので、空席らしさのスコアを emptyScoreThreshold までに抑える。
+    /// こうしておくと、近づいて物が見つかったとき（-3）すぐに案内先から外れる
+    var isVerifiedNear = false
 
     /// 空席として数え、案内先の候補にしてよいか（空席の観測が続いている）
     var isEmpty: Bool { emptinessScore >= SeatTrackingConfig.emptyScoreThreshold }
@@ -74,8 +78,9 @@ struct Track {
         self.emptinessScore = SeatTrackingConfig.emptyEvidence
     }
 
-    /// 空席として観測された
-    mutating func addEmptyObservation(_ position: simd_float3, now: TimeInterval) {
+    /// 空席として観測された（isNear：近くで厳しい判定を通った観測か）
+    mutating func addEmptyObservation(_ position: simd_float3, isNear: Bool, now: TimeInterval) {
+        if isNear { isVerifiedNear = true }
         recentObservations.append(position)
         if recentObservations.count > SeatTrackingConfig.positionHistoryCount {
             recentObservations.removeFirst(recentObservations.count - SeatTrackingConfig.positionHistoryCount)
@@ -93,7 +98,9 @@ struct Track {
     }
 
     mutating func applyEvidence(_ delta: Int, now: TimeInterval) {
-        emptinessScore = min(SeatTrackingConfig.scoreMax, max(SeatTrackingConfig.scoreMin, emptinessScore + delta))
+        // 近くで確かめていない仮の空席は、空席と数えられるぎりぎりまでしかスコアを上げない
+        let upperLimit = isVerifiedNear ? SeatTrackingConfig.scoreMax : SeatTrackingConfig.emptyScoreThreshold
+        emptinessScore = min(upperLimit, max(SeatTrackingConfig.scoreMin, emptinessScore + delta))
         lastEvidenceAt = now
     }
 
@@ -158,10 +165,11 @@ final class SeatTracker {
 
     /// 1回の推論結果を取り込む。座面の位置と「埋まっている」領域は、どちらも同じフレームのもの
     /// - Parameters:
-    ///   - seatPositions: 空席として検出され、座面の位置が推定できたもの
+    ///   - seatObservations: 空席として検出され、座面の位置が推定できたもの。
+    ///     isNear は近くで厳しい判定を通った観測か（遠い椅子は「仮の空席」）
     ///   - occupiedRects: 同じフレームで「埋まっている」と見た領域（画面座標）。
     ///     person・荷物などの BBox、荷物が載った椅子・座面に物があると判定した椅子の BBox
-    func integrate(seatPositions: [simd_float3],
+    func integrate(seatObservations: [(position: simd_float3, isNear: Bool)],
                    occupiedRects: [CGRect],
                    label: String,
                    frame: ARFrame,
@@ -183,7 +191,7 @@ final class SeatTracker {
 
         // 2) 空席の観測：最も近い既存トラックに対応付け、無ければ新しく作る
         var matched = Set<UUID>()
-        for position in seatPositions {
+        for (position, isNear) in seatObservations {
             let nearest = tracks.values
                 .filter { !matched.contains($0.id) }
                 .map { (id: $0.id, distance: Self.horizontalDistance($0.worldPosition, position)) }
@@ -191,10 +199,11 @@ final class SeatTracker {
                 .min { $0.distance < $1.distance }
 
             if let nearest {
-                tracks[nearest.id]?.addEmptyObservation(position, now: now)
+                tracks[nearest.id]?.addEmptyObservation(position, isNear: isNear, now: now)
                 matched.insert(nearest.id)
             } else if tracks.count < SeatTrackingConfig.maxTracks {
-                let track = Track(label: label, position: position, now: now)
+                var track = Track(label: label, position: position, now: now)
+                track.isVerifiedNear = isNear
                 tracks[track.id] = track
                 matched.insert(track.id)
             }

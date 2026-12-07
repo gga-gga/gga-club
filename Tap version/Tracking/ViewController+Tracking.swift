@@ -95,7 +95,8 @@ extension ViewController {
             .prefix(3)
             .map { track -> String in
                 let mark = track.id == targetID ? "★" : "  "
-                let state = track.isEmpty ? "空席" : "埋まり"
+                // 「仮」＝遠くから見ただけで、まだ近くで座面を確かめていない空席
+                let state = track.isEmpty ? (track.isVerifiedNear ? "空席" : "空席(仮)") : "埋まり"
                 let yaw = yawAngleToCameraCenter(worldPos: track.worldPosition).map { String(format: "%+.0f°", $0) } ?? "-"
                 let distance = String(format: "%.1fm", horizontalDistance(from: cameraPosition, to: track))
                 return "\(mark)\(state) \(yaw) (\(distance))"
