@@ -27,6 +27,8 @@ enum SeatTrackingConfig {
     static let confirmationMinObservations = 3
     static let confirmationMinDuration: TimeInterval = 1.0
     static let confirmationMaxSpread: Float = 0.2
+    /// 遠くから見ただけの席（近くで確かめていない）の広がりの条件。遠いと座面の中心の推定がばらつくため少し緩める
+    static let confirmationMaxSpreadUnverified: Float = 0.3
     /// 空席らしさのスコア。空席として観測 +1、人・物が重なって観測 -3（埋まった方向に早く反応させる。安全側）
     static let emptyEvidence = 1
     static let occupiedEvidence = -3
@@ -92,7 +94,8 @@ struct Track {
         if !isConfirmed,
            observationCount >= SeatTrackingConfig.confirmationMinObservations,
            now - firstObservedAt >= SeatTrackingConfig.confirmationMinDuration,
-           horizontalSpread <= SeatTrackingConfig.confirmationMaxSpread {
+           horizontalSpread <= (isVerifiedNear ? SeatTrackingConfig.confirmationMaxSpread
+                                               : SeatTrackingConfig.confirmationMaxSpreadUnverified) {
             isConfirmed = true
         }
     }

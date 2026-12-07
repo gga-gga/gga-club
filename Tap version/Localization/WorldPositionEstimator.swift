@@ -158,17 +158,21 @@ enum SeatLocalizationFailure {
     case trackingLimited
     /// 近いのに座面がほとんど見えない（座面が物でふさがれている）
     case blocked(count: Int, distance: Float)
-    /// 見えた座面が狭すぎる（一部が物で隠れている）
-    case tooSmall(lateral: Float, depth: Float)
+    /// 見えた座面が狭すぎる（一部が物で隠れている）。isFar：遠い椅子での判定
+    case tooSmall(lateral: Float, depth: Float, isFar: Bool)
     /// 座面の高さがそろっていない（別の物の面が混ざっている）
-    case notFlat(spread: Float)
+    case notFlat(spread: Float, isFar: Bool)
     /// 座面の上に物が載っている
-    case objectOnSeat(points: Int)
+    case objectOnSeat(points: Int, isFar: Bool)
 
-    /// 座面に物がある（埋まっている）証拠になる失敗か。座席の追跡で「埋まっている」観測として扱う
+    /// 座面に物がある（埋まっている）証拠になる失敗か。座席の追跡で「埋まっている」観測として扱う。
+    /// 遠い椅子での「狭い・平らでない・物がある」は、点がまばらで深度もばらつくため、空いていても
+    /// 起きやすい。そこで遠い椅子では「分からない」として扱い、埋まっている証拠にはしない
+    /// （空席の証拠にもしない。近づいたら厳しい判定で確かめる。荷物そのものは物体の検出で別に拾う）
     var indicatesObstruction: Bool {
         switch self {
-        case .blocked, .tooSmall, .notFlat, .objectOnSeat: return true
+        case .blocked: return true
+        case .tooSmall(_, _, let isFar), .notFlat(_, let isFar), .objectOnSeat(_, let isFar): return !isFar
         case .noFloorEstimate, .noDepth, .tooFewPoints, .tooSpread, .trackingLimited: return false
         }
     }
@@ -184,12 +188,12 @@ enum SeatLocalizationFailure {
             return String(format: "広がり過大(幅%.2f 奥%.2f)", lateral, depth)
         case .blocked(let count, let distance):
             return String(format: "座面ふさがり(%d点 %.1fm)", count, distance)
-        case .tooSmall(let lateral, let depth):
-            return String(format: "座面が狭い(幅%.2f 奥%.2f)", lateral, depth)
-        case .notFlat(let spread):
-            return String(format: "座面が平らでない(高さ差%.2f)", spread)
-        case .objectOnSeat(let points):
-            return "座面に物(\(points)点)"
+        case .tooSmall(let lateral, let depth, let isFar):
+            return String(format: "座面が狭い(幅%.2f 奥%.2f)", lateral, depth) + (isFar ? " 遠いので保留" : "")
+        case .notFlat(let spread, let isFar):
+            return String(format: "座面が平らでない(高さ差%.2f)", spread) + (isFar ? " 遠いので保留" : "")
+        case .objectOnSeat(let points, let isFar):
+            return "座面に物(\(points)点)" + (isFar ? " 遠いので保留" : "")
         }
     }
 }
@@ -417,14 +421,14 @@ enum WorldPositionEstimator {
         let minLateral = isFar ? SeatLocalizationConfig.minSurfaceLateralExtentFar : SeatLocalizationConfig.minSurfaceLateralExtent
         let minDepth = isFar ? SeatLocalizationConfig.minSurfaceDepthExtentFar : SeatLocalizationConfig.minSurfaceDepthExtent
         guard lateralExtent >= minLateral, depthExtent >= minDepth else {
-            return .failed(.tooSmall(lateral: lateralExtent, depth: depthExtent))
+            return .failed(.tooSmall(lateral: lateralExtent, depth: depthExtent, isFar: isFar))
         }
 
         // 安全側の判定2：座面の高さがそろっていない（別の物の面が混ざっている）。遠い椅子は少し緩める
         let heightSpread = percentileRange(surfacePoints.map { $0.y })
         let maxSpread = isFar ? SeatLocalizationConfig.maxSurfaceHeightSpreadFar : SeatLocalizationConfig.maxSurfaceHeightSpread
         guard heightSpread <= maxSpread else {
-            return .failed(.notFlat(spread: heightSpread))
+            return .failed(.notFlat(spread: heightSpread, isFar: isFar))
         }
 
         let seatCenter = simd_float3(median(surfacePoints.map { $0.x }),
@@ -442,7 +446,7 @@ enum WorldPositionEstimator {
             return simd_dot(offset, forwardH) <= SeatLocalizationConfig.clearanceBackrestMargin
         }.count
         guard pointsOnSeat < SeatLocalizationConfig.maxPointsAboveSeat else {
-            return .failed(.objectOnSeat(points: pointsOnSeat))
+            return .failed(.objectOnSeat(points: pointsOnSeat, isFar: isFar))
         }
 
         // デバッグ表示用の画面座標
