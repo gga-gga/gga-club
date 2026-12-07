@@ -236,6 +236,8 @@ extension ViewController {
 
     /// 誘導を止めて、状況確認からやり直す（誘導中に空席が見つからない状態が続いたとき）
     func returnToSituationCheck() {
+        // 検証用：誘導中に空席が見つからず確認に戻ったなら、そのように記録する（誘導中でなければ何もしない）
+        recordGuidanceEnd { .returnedToCheck(seconds: $0) }
         isGuidancePaused = true
         abortConfirmationDeadline = nil
         noSeatMonitor.reset()

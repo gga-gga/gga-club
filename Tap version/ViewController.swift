@@ -42,6 +42,10 @@ final class ViewController: UIViewController, ARSCNViewDelegate {
     var isShowingOGMMap = false
     /// 検証用：誘導を開始した時刻。描画スレッドがこれを見て、その瞬間の OGM を保存する（stateQueue で保護）
     var ogmCaptureRequestedAt: TimeInterval?
+    /// 検証用：誘導の開始時刻（完了時間の計測。メインスレッド）と、誘導開始時に取った地図（終了時に結果を書き足す）
+    var guidanceStartedAt: TimeInterval?
+    var guidanceStartedDate: Date?
+    var pendingOGMCapture: (snapshot: OGMMapView.Snapshot, info: OGMCaptureInfo)?
     var viewSize: CGSize = .zero // メインでのみ更新（BGからUIViewを触らない）
     var displayOrientation: UIInterfaceOrientation = .portrait // 同上（画面座標への変換に使う）
 
@@ -283,7 +287,7 @@ final class ViewController: UIViewController, ARSCNViewDelegate {
                                       cameraPosition: cameraPosition) + "\n" + planLine
         DispatchQueue.main.async {
             if let ogmCapture = ogmCapture {
-                OGMCaptureExporter.save(snapshot: ogmCapture.snapshot, info: ogmCapture.info)
+                self.receiveOGMCapture(snapshot: ogmCapture.snapshot, info: ogmCapture.info)
             }
             if self.isGuidancePaused {
                 self.TextView.text = statusSummary
@@ -327,6 +331,9 @@ final class ViewController: UIViewController, ARSCNViewDelegate {
 
     // MARK: - 案内開始・中断・終了
     func prepareForExit() {
+        // 検証用：誘導の途中で画面を離れるなら「未完了」として記録する（終了・中断で記録済みなら何もしない）
+        recordGuidanceEnd { .unfinished(seconds: $0) }
+
         // 終了処理中
         isFinishingNavigation = true
 
@@ -389,6 +396,9 @@ final class ViewController: UIViewController, ARSCNViewDelegate {
 
     /// 到着時に「終了」を選んだ
     func finishAtArrival() {
+        // 検証用：誘導開始からここ（到着後の背面タップ3回）までを完了時間として記録する
+        recordGuidanceEnd { .completed(seconds: $0) }
+
         // 終了処理中フラグON（この間は他の案内は一切禁止）
         isFinishingNavigation = true
         isAwaitingArrivalDecision = false
@@ -414,9 +424,9 @@ final class ViewController: UIViewController, ARSCNViewDelegate {
         // 状況確認で見回している間が候補を集める時間にあたるので、待たずに最も近い空席を選ばせる
         stateQueue.sync {
             seatTracker.requestImmediateSelection()
-            // 検証用：誘導を始めた瞬間の OGM を保存する（OGMCaptureExporter）
-            ogmCaptureRequestedAt = CACurrentMediaTime()
         }
+        // 検証用：完了時間の計測を始め、誘導を始めた瞬間の OGM を保存させる（OGMCaptureExporter）
+        beginGuidanceRecord()
         isGuidancePaused = false
         abortConfirmationDeadline = nil
         stopSituationCheck()

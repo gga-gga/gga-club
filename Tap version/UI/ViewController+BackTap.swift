@@ -97,6 +97,9 @@ extension ViewController: ShortcutActionHandling {
     }
 
     private func abortNavigation() {
+        // 検証用：中断として記録する
+        recordGuidanceEnd { .aborted(seconds: $0) }
+
         // 以降の案内・振動を止める
         isFinishingNavigation = true
         directionHaptics.stop()
