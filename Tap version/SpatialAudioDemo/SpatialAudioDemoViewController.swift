@@ -117,6 +117,12 @@ final class SpatialAudioDemoViewController: UIViewController, ShortcutActionHand
     private var sessionUsesAlignedCue = true
     private var sessionTone: SpatialBeaconPlayer.Tone = .beep
     private var sessionUsesHead = true
+    /// セッションを始めた時刻（ファイル名・一覧・画面に書く）
+    private var sessionStartedAt = Date()
+    /// 今のセッションのまとめを保存したか（終了・中止・画面を閉じたときに1回だけ保存する）
+    private var sessionSaved = true
+    /// 前のセッションの結果（画面で、今のセッションの下に新しい順で積み上げる）
+    private var previousSessionsText = ""
 
     // MARK: - 画面の部品（スタッフ用）
 
@@ -157,6 +163,10 @@ final class SpatialAudioDemoViewController: UIViewController, ShortcutActionHand
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        // セッションの途中で画面を閉じたら、そこまでのまとめを保存しておく
+        if !sessionSaved && !results.isEmpty {
+            saveSessionSummary(status: "途中で閉じた")
+        }
         ShortcutActionCenter.shared.clearHandler(self)
         UIApplication.shared.isIdleTimerDisabled = false
         displayLink?.invalidate()
@@ -211,9 +221,16 @@ final class SpatialAudioDemoViewController: UIViewController, ShortcutActionHand
         beacon.rendering = sessionRendering
         beacon.tone = sessionTone
         beacon.isSounding = false
+        // 前のセッションの結果は消さずに、画面の下に積み上げる（ファイルには保存済み）
+        if !results.isEmpty {
+            let previous = resultText()
+            previousSessionsText = previousSessionsText.isEmpty ? previous : previous + "\n\n" + previousSessionsText
+        }
         results = []
         trialIndex = 0
-        resultView.text = ""
+        sessionStartedAt = Date()
+        sessionSaved = false
+        refreshResultView()
 
         let count = Self.trialOffsetsDeg.count
         let cue = sessionUsesAlignedCue
@@ -327,7 +344,11 @@ final class SpatialAudioDemoViewController: UIViewController, ShortcutActionHand
                                    firstTurnCorrect: firstTurnCorrect,
                                    listeningSource: trialListeningSource))
         headCalibration = nil
-        resultView.text = resultText()
+        // 1回終わるごとに一覧ファイルへ1行足す（あとでセッションが途切れても、ここまでは残る）
+        if let last = results.last {
+            appendTrialRow(last, number: results.count)
+        }
+        refreshResultView()
         trialIndex += 1
 
         let isLast = trialIndex >= Self.trialOffsetsDeg.count
@@ -364,7 +385,8 @@ final class SpatialAudioDemoViewController: UIViewController, ShortcutActionHand
     private func abortSession() {
         beacon.isSounding = false
         phase = .finished
-        resultView.text = resultText()
+        refreshResultView()
+        saveSessionSummary(status: "中止")
         say("体験を中止しました。")
         updateStatus("中止しました。3回タップでもう一度始められます。")
     }
@@ -372,7 +394,8 @@ final class SpatialAudioDemoViewController: UIViewController, ShortcutActionHand
     private func finishSession(spokenHead: String) {
         beacon.isSounding = false
         phase = .finished
-        resultView.text = resultText()
+        refreshResultView()
+        saveSessionSummary(status: "終了")
         let found = results.filter { if case .found = $0.outcome { return true } else { return false } }.count
         say("\(spokenHead)これで終わりです。\(results.count)回のうち\(found)回、音の方向を向けました。お疲れさまでした。")
         updateStatus("終了しました。3回タップでもう一度始められます。")
@@ -461,8 +484,7 @@ final class SpatialAudioDemoViewController: UIViewController, ShortcutActionHand
     }
 
     private func resultText() -> String {
-        let renderingName = sessionRendering == .hrtf ? "立体音響" : "左右の音量だけ"
-        var lines = ["設定：\(renderingName)・\(sessionTone.displayName)・正面の合図\(sessionUsesAlignedCue ? "あり" : "なし")・頭の向き\(sessionUsesHead ? "使う" : "使わない")"]
+        var lines = [Self.stamp(sessionStartedAt, format: "HH:mm:ss") + " 開始　設定：" + settingsText()]
 
         var foundSeconds: [TimeInterval] = []
         var turnsJudged = 0
@@ -505,6 +527,107 @@ final class SpatialAudioDemoViewController: UIViewController, ShortcutActionHand
             lines.append("最初の向きが合っていた回数：\(turnsCorrect) / \(turnsJudged)")
         }
         return lines.joined(separator: "\n")
+    }
+
+    private func settingsText() -> String {
+        let renderingName = sessionRendering == .hrtf ? "立体音響" : "左右の音量だけ"
+        return "\(renderingName)・\(sessionTone.displayName)・正面の合図\(sessionUsesAlignedCue ? "あり" : "なし")"
+            + "・頭の向き\(sessionUsesHead ? "使う" : "使わない")"
+    }
+
+    /// 画面の結果：今のセッションを上に、前のセッションをその下に新しい順で出す
+    private func refreshResultView() {
+        var text = resultText()
+        if !previousSessionsText.isEmpty {
+            text += "\n\n―― 前のセッション ――\n" + previousSessionsText
+        }
+        resultView.text = text
+    }
+
+    // MARK: - 記録の保存（書類フォルダの SpatialAudio）
+    //
+    //  - results.csv：1回終わるごとに1行足す（どのセッションの何回目か、設定、方向、結果）
+    //  - session_<開始日時>.txt：セッションが終わった・中止した・画面を閉じたときに、画面のまとめをそのまま保存する
+    //  「ファイル」アプリで見るには、Info.plist に UIFileSharingEnabled と LSSupportsOpeningDocumentsInPlace（YES）が要る。
+    //  無くても保存はされ、Mac の Xcode の「Devices and Simulators」から取り出せる。
+
+    private func appendTrialRow(_ result: TrialResult, number: Int) {
+        let outcomeText: String
+        let secondsText: String
+        switch result.outcome {
+        case .found(let seconds):
+            outcomeText = "向けた"
+            secondsText = String(format: "%.1f", seconds)
+        case .timedOut:
+            outcomeText = "時間切れ"
+            secondsText = ""
+        case .skipped:
+            outcomeText = "飛ばした"
+            secondsText = ""
+        }
+        let firstTurnText: String
+        switch result.firstTurnCorrect {
+        case .some(true): firstTurnText = "合っていた"
+        case .some(false): firstTurnText = "違った"
+        case .none: firstTurnText = ""
+        }
+        let cells = [
+            Self.stamp(sessionStartedAt, format: "yyyy/MM/dd HH:mm:ss"),
+            sessionRendering == .hrtf ? "立体音響" : "左右の音量だけ",
+            sessionTone.displayName,
+            sessionUsesAlignedCue ? "あり" : "なし",
+            sessionUsesHead ? "使う" : "使わない",
+            String(number),
+            String(Int(result.offsetDeg)),
+            outcomeText,
+            secondsText,
+            firstTurnText,
+            result.listeningSource.text
+        ]
+        let line = cells.joined(separator: ",") + "\n"
+        DispatchQueue.global(qos: .utility).async {
+            do {
+                let url = try Self.recordFolder().appendingPathComponent("results.csv")
+                // Excel で文字化けしないよう BOM 付き。小さいファイルなので、読み込んで1行足して書き戻す
+                let header = "\u{FEFF}セッション開始,方向の付け方,音の種類,正面の合図,頭の向き,回,方向(度・右が+),結果,秒,最初の向き,聞く向き\n"
+                var data = (try? Data(contentsOf: url)) ?? Data(header.utf8)
+                data.append(Data(line.utf8))
+                try data.write(to: url, options: .atomic)
+            } catch {
+                print("Spatial audio result append error:", error)
+            }
+        }
+    }
+
+    private func saveSessionSummary(status: String) {
+        guard !sessionSaved else { return }
+        sessionSaved = true
+        let text = "状態：\(status)\n" + resultText() + "\n"
+        let fileName = "session_" + Self.stamp(sessionStartedAt, format: "yyyyMMdd_HHmmss") + ".txt"
+        DispatchQueue.global(qos: .utility).async {
+            do {
+                let url = try Self.recordFolder().appendingPathComponent(fileName)
+                try Data(text.utf8).write(to: url, options: .atomic)
+            } catch {
+                print("Spatial audio session save error:", error)
+            }
+        }
+    }
+
+    /// 書類フォルダの中の保存先（無ければ作る）
+    nonisolated private static func recordFolder() throws -> URL {
+        let documents = try FileManager.default.url(for: .documentDirectory, in: .userDomainMask,
+                                                    appropriateFor: nil, create: true)
+        let folder = documents.appendingPathComponent("SpatialAudio", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder
+    }
+
+    private static func stamp(_ date: Date, format: String) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = format
+        return formatter.string(from: date)
     }
 
     // MARK: - 画面の組み立て
