@@ -20,6 +20,9 @@ struct TrackingStepResult {
     var shouldBeginArrival = false
     /// 席のすぐ近くまで来たが、まだ空席の方を向いていない（経路ではなく空席の方へ向きを変えてもらう）
     var isFinalApproach = false
+    /// 到着と判定したときの、空席までの水平距離[m]と、空席の向きのずれ[deg]（右が +）。検証用の記録
+    var arrivalDistance: Float?
+    var arrivalYawDeg: Float?
     /// 確定済みで空席と判定されている席の数（重複なし）
     var availableSeatCount = 0
     /// 直近の推論で1画面に映った人数と、状況確認中のその最大値
@@ -57,6 +60,8 @@ extension ViewController {
                 if distance <= arrivalThresholdMeters, abs(seatYaw) <= arrivalFacingToleranceDeg {
                     seatTracker.markArrivalAnnounced(target.id)
                     isInFinalApproach = false
+                    result.arrivalDistance = distance
+                    result.arrivalYawDeg = seatYaw
                     if askExitOnArrivalEnabled {
                         result.shouldBeginArrival = true
                     }

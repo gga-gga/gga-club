@@ -47,7 +47,9 @@ final class ViewController: UIViewController, ARSCNViewDelegate {
     var guidanceStartedDate: Date?
     var pendingOGMCapture: (snapshot: OGMMapView.Snapshot, info: OGMCaptureInfo)?
     /// 検証用：到着と判定した瞬間の地図と、そこまでに歩いた軌跡（メインスレッド。終了時に画像にする）
-    var arrivalOGMCapture: (snapshot: OGMMapView.Snapshot, trail: [simd_float2])?
+    var arrivalOGMCapture: (snapshot: OGMMapView.Snapshot, trail: GuidanceTrail, events: [OGMMapView.EventMarker])?
+    /// 検証用：誘導中の出来事（聞き直し・「止まってください」・案内先の切り替え）と場所（メインスレッド）
+    var guidanceEvents: [OGMMapView.EventMarker] = []
     /// 検証用：誘導中の指標（到着判定までの時間・聞き直し・案内先の切り替え。メインスレッド）
     var guidanceMetrics = OGMGuidanceMetrics()
     /// 検証用：誘導中に実際に歩いた距離（stateQueue で保護。描画スレッドが積み上げる）
@@ -266,7 +268,7 @@ final class ViewController: UIViewController, ARSCNViewDelegate {
         let m = frame.camera.transform
         let cameraPosition = simd_float3(m.columns.3.x, m.columns.3.y, m.columns.3.z)
         // 検証用：誘導中に実際に歩いた距離を積み上げる（誘導中でなければ何もしない）
-        stateQueue.sync { self.guidanceWalk.add(cameraPosition) }
+        stateQueue.sync { self.guidanceWalk.add(cameraPosition, now: CACurrentMediaTime()) }
 
         // ここ（描画スレッド）では計算だけを行い、読み上げ・振動・画面表示はメインスレッドで行う
         // トラックの時刻は推論側と同じ時計（CACurrentMediaTime）で扱う
@@ -310,7 +312,7 @@ final class ViewController: UIViewController, ARSCNViewDelegate {
             ogmCapture = (captureSnapshot, info)
         }
         // 検証用：到着と判定した瞬間の地図と、そこまでに歩いた軌跡（保存する画像はこの地図にする）
-        var arrivalCapture: (snapshot: OGMMapView.Snapshot, trail: [simd_float2])?
+        var arrivalCapture: (snapshot: OGMMapView.Snapshot, trail: GuidanceTrail)?
         if step.shouldBeginArrival {
             let arrivalSnapshot = mapSnapshot ?? makeOGMMapSnapshot(cameraTransform: m, plan: plan,
                                                                     confirmedTracks: step.confirmedTracks,
@@ -338,7 +340,7 @@ final class ViewController: UIViewController, ARSCNViewDelegate {
                 if let arrivalCapture = arrivalCapture {
                     self.receiveArrivalOGM(snapshot: arrivalCapture.snapshot, trail: arrivalCapture.trail)
                 }
-                self.noteGuidanceArrival()
+                self.noteGuidanceArrival(distance: step.arrivalDistance, yawDeg: step.arrivalYawDeg)
                 self.beginArrivalDecision()
             }
             self.latestGuidance = guidance

@@ -7,6 +7,8 @@
 //
 //  画像に描くもの：到着したときの地図（セル・座席・自分の位置と向き）に、
 //   - 誘導開始時に計算した経路（赤い破線）と、実際に歩いた軌跡（青い線）、スタート地点（白丸）を重ねる
+//   - 軌跡の上に5秒ごとの点（10秒ごとに秒数）。点が詰まっている所＝ゆっくり歩いた・止まっていた
+//   - 出来事の印：聞＝聞き直し（背面タップ2回）、止＝「止まってください」、替＝案内先の切り替え
 //   - 点群（緑・赤の点）と、到着したときの経路は描かない
 //   - 上の端に 1m の物差し。地図の上＝スタートから案内先の方向。全体が入るように縮尺を自動で合わせる
 //  到着しないまま誘導が終わったときは、誘導開始時の地図に軌跡を重ねる
@@ -28,6 +30,9 @@
 //   - 案内先の切り替え：案内中の空席が埋まった・見失った回数（別の空席に切り替えた場合も、代わりが無かった場合も）
 //   - 歩いた距離と開始時の経路の長さ：歩いた距離 ÷ 経路の長さ が 1 より大きいほど遠回りした。
 //     開始時の経路は、見えている範囲の端までで止まることがある（遠い席では実際の道のりより短く出る）
+//   - 「止まってください」の回数：進んでいる途中で向きが大きくずれて、向きを変える段階に戻った回数
+//   - 到着時の距離と向きのずれ：到着と判定した瞬間の、空席（座面の中心）までの距離と、空席が正面から
+//     何度ずれていたか（右が +）。空席の方を向いて、手が届く位置で到着できたかを確かめる
 //
 //  保存するもの：
 //   - 画像（PNG）：上に書いた地図に、時刻・結果・指標・開始時の状態を書き足したもの
@@ -61,12 +66,23 @@ struct OGMCaptureInfo {
     let trackingText: String
 }
 
+/// 誘導中に歩いた軌跡（水平面 x,z）と、各点の誘導開始からの秒数
+struct GuidanceTrail {
+    var points: [simd_float2] = []
+    var seconds: [TimeInterval] = []
+}
+
 /// 誘導中の指標（メインスレッドで数える）
 struct OGMGuidanceMetrics {
     /// 誘導開始から、最初に到着と判定するまで[秒]
     var arrivalSeconds: TimeInterval?
+    /// 到着と判定した瞬間の、空席までの水平距離[m]と、空席の向きのずれ[deg]（右が +）。最後の到着判定のもの
+    var arrivalDistance: Float?
+    var arrivalYawDeg: Float?
     /// 聞き直し（背面タップ2回）の回数
     var repeatCount = 0
+    /// 「止まってください」の回数
+    var stopCount = 0
     /// 案内先が埋まった／見失った回数
     var lostOccupied = 0
     var lostSight = 0
@@ -85,14 +101,16 @@ struct GuidanceWalkMeter {
 
     private(set) var isRunning = false
     private(set) var meters: Float = 0
-    /// 歩いた軌跡（水平面 x,z）。積み上げた点だけを残す（立ち止まっているときの揺れは入らない）
-    private(set) var trail: [simd_float2] = []
+    /// 歩いた軌跡。積み上げた点だけを残す（立ち止まっているときの揺れは入らない）
+    private(set) var trail = GuidanceTrail()
+    private var startedAt: TimeInterval = 0
     private var lastPosition: simd_float2?
 
-    mutating func start() {
+    mutating func start(now: TimeInterval) {
         isRunning = true
         meters = 0
-        trail = []
+        trail = GuidanceTrail()
+        startedAt = now
         lastPosition = nil
     }
 
@@ -103,12 +121,12 @@ struct GuidanceWalkMeter {
         return meters
     }
 
-    mutating func add(_ position: simd_float3) {
+    mutating func add(_ position: simd_float3, now: TimeInterval) {
         guard isRunning else { return }
         let xz = simd_float2(position.x, position.z)
         guard let last = lastPosition else {
             lastPosition = xz
-            trail.append(xz)
+            appendTrail(xz, now: now)
             return
         }
         let step = simd_length(xz - last)
@@ -117,7 +135,12 @@ struct GuidanceWalkMeter {
             meters += step
         }
         lastPosition = xz
-        trail.append(xz)
+        appendTrail(xz, now: now)
+    }
+
+    private mutating func appendTrail(_ xz: simd_float2, now: TimeInterval) {
+        trail.points.append(xz)
+        trail.seconds.append(now - startedAt)
     }
 }
 
@@ -165,7 +188,7 @@ enum OGMCaptureExporter {
     private static let imageSize = CGSize(width: 600, height: 900)
     private static let headerHeight: CGFloat = 156
     /// 物差しの下地の高さ（地図は、ヘッダーと物差しの下の範囲に収める）
-    private static let rulerHeight: CGFloat = 50
+    private static let rulerHeight: CGFloat = 66
     /// 全体を入れるために縮尺を変える範囲[pt/m]と、地図の周りに残す余白[m]・最小の幅[m]
     private static let maxPointsPerMeter: CGFloat = 70
     private static let minPointsPerMeter: CGFloat = 25
@@ -190,10 +213,13 @@ enum OGMCaptureExporter {
     /// 画像に描く地図を作る：到着時の地図（無ければ開始時の地図）に、開始時の経路と歩いた軌跡を重ねる。
     /// 到着時・開始時の「その時点の経路」と次に向かう点は描かない（開始時の経路と紛らわしいため）
     static func composeSnapshot(start: OGMMapView.Snapshot, arrival: OGMMapView.Snapshot?,
-                                trail: [simd_float2]) -> (snapshot: OGMMapView.Snapshot, moment: MapMoment) {
+                                trail: GuidanceTrail,
+                                events: [OGMMapView.EventMarker]) -> (snapshot: OGMMapView.Snapshot, moment: MapMoment) {
         var snapshot = arrival ?? start
         snapshot.startPath = start.path
-        snapshot.trail = trail
+        snapshot.trail = trail.points
+        snapshot.trailSeconds = trail.seconds
+        snapshot.events = events
         snapshot.path = []
         snapshot.steeringPoint = nil
         return (snapshot, arrival == nil ? .start : .arrival)
@@ -201,15 +227,16 @@ enum OGMCaptureExporter {
 
     /// 記録中の地図を、書類フォルダに仮保存する（誘導開始時と到着時。メインスレッドで呼ぶ）
     static func saveDraft(start: OGMMapView.Snapshot, arrival: OGMMapView.Snapshot?,
-                          trail: [simd_float2], info: OGMCaptureInfo) {
-        let composed = composeSnapshot(start: start, arrival: arrival, trail: trail)
+                          trail: GuidanceTrail, events: [OGMMapView.EventMarker], info: OGMCaptureInfo) {
+        let composed = composeSnapshot(start: start, arrival: arrival, trail: trail, events: events)
         writeFiles(snapshot: composed.snapshot, moment: composed.moment, info: info, outcome: nil, metrics: nil)
     }
 
     /// 誘導が終わったら、結果と指標を書き足して保存し直す。写真アプリにも保存し、一覧に1行足す
-    static func saveFinal(start: OGMMapView.Snapshot, arrival: OGMMapView.Snapshot?, trail: [simd_float2],
+    static func saveFinal(start: OGMMapView.Snapshot, arrival: OGMMapView.Snapshot?, trail: GuidanceTrail,
+                          events: [OGMMapView.EventMarker],
                           info: OGMCaptureInfo, outcome: OGMCaptureOutcome, metrics: OGMGuidanceMetrics) {
-        let composed = composeSnapshot(start: start, arrival: arrival, trail: trail)
+        let composed = composeSnapshot(start: start, arrival: arrival, trail: trail, events: events)
         let image = writeFiles(snapshot: composed.snapshot, moment: composed.moment, info: info,
                                outcome: outcome, metrics: metrics)
         if canSaveToPhotos {
@@ -239,7 +266,10 @@ enum OGMCaptureExporter {
             info.map { String($0.personCount) } ?? "",
             meters(info?.targetDistance),
             info?.planStatus ?? "",
-            info == nil ? "" : "OGM_" + fileStamp(startedAt) + ".png"
+            info == nil ? "" : "OGM_" + fileStamp(startedAt) + ".png",
+            String(metrics.stopCount),
+            meters(metrics.arrivalDistance),
+            metrics.arrivalYawDeg.map { String(format: "%+.0f", $0) } ?? ""
         ]
         let line = cells.map { $0.replacingOccurrences(of: ",", with: " ") }.joined(separator: ",") + "\n"
         DispatchQueue.global(qos: .utility).async {
@@ -264,7 +294,8 @@ enum OGMCaptureExporter {
     nonisolated private static func appendLine(_ line: String) throws {
         let url = try captureFolder().appendingPathComponent("results.csv")
         let header = "\u{FEFF}開始時刻,結果,秒,到着判定までの秒,聞き直し,案内先の切り替え,うち埋まった,うち見失った,"
-            + "歩いた距離(m),開始時の経路(m),歩いた距離÷経路,空席(確定),人,案内先までの距離(m),経路の状態,画像\n"
+            + "歩いた距離(m),開始時の経路(m),歩いた距離÷経路,空席(確定),人,案内先までの距離(m),経路の状態,画像,"
+            + "止まっての回数,到着時の距離(m),到着時の向きのずれ(度・右が+)\n"
         // 小さいファイルなので、読み込んで1行足して書き戻す
         var data = (try? Data(contentsOf: url)) ?? Data(header.utf8)
         data.append(Data(line.utf8))
@@ -318,7 +349,8 @@ enum OGMCaptureExporter {
             mapView.pointsPerMeter = maxPointsPerMeter
         }
         mapView.scaleBarTop = headerHeight
-        mapView.scaleBarNote = "地図の上＝スタートから案内先の方向　赤の破線＝開始時の経路　青＝歩いた軌跡"
+        mapView.scaleBarNote = "地図の上＝スタートから案内先の方向　赤の破線＝開始時の経路　青＝歩いた軌跡（白い点＝5秒ごと）\n"
+            + "聞＝聞き直し　止＝「止まってください」　替＝案内先の切り替え"
         mapView.update(snapshot)
 
         let format = UIGraphicsImageRendererFormat()
@@ -391,8 +423,14 @@ enum OGMCaptureExporter {
             lines.append(("結果：記録中（誘導が終わると書き足す）", .boldSystemFont(ofSize: 17), .white))
         }
         if let metrics {
-            let arrival = metrics.arrivalSeconds.map { String(format: "到着判定 %.1f秒", $0) } ?? "到着判定 なし"
-            lines.append(("\(arrival)　聞き直し \(metrics.repeatCount)回　案内先の切り替え \(metrics.targetChangeCount)回"
+            var arrival = metrics.arrivalSeconds.map { String(format: "到着判定 %.1f秒", $0) } ?? "到着判定 なし"
+            if let distance = metrics.arrivalDistance, let yaw = metrics.arrivalYawDeg {
+                arrival += String(format: "（空席まで %.2fm・向きのずれ %@%.0f°）",
+                                  distance, yaw >= 0 ? "右" : "左", abs(yaw))
+            }
+            lines.append((arrival, .systemFont(ofSize: 13), .white))
+            lines.append(("聞き直し \(metrics.repeatCount)回　止まって \(metrics.stopCount)回　"
+                          + "案内先の切り替え \(metrics.targetChangeCount)回"
                           + "（埋まった \(metrics.lostOccupied)・見失った \(metrics.lostSight)）",
                           .systemFont(ofSize: 13), .white))
             var walk = String(format: "歩いた距離 %.2fm", metrics.walkedMeters)
@@ -459,6 +497,9 @@ enum OGMCaptureExporter {
                 "walkedMeters": Double(metrics.walkedMeters)
             ]
             if let arrival = metrics.arrivalSeconds { entry["arrivalSeconds"] = arrival }
+            entry["stopCount"] = metrics.stopCount
+            if let distance = metrics.arrivalDistance { entry["arrivalDistance"] = Double(distance) }
+            if let yaw = metrics.arrivalYawDeg { entry["arrivalYawDeg"] = Double(yaw) }
             if let ratio = detourRatio(walked: metrics.walkedMeters, path: info.pathLength) {
                 entry["walkedOverPath"] = Double(ratio)
             }
@@ -484,7 +525,21 @@ enum OGMCaptureExporter {
             return ["x": Double(seat.positionXZ.x), "z": Double(seat.positionXZ.y), "kind": kind]
         }
         root["startPath"] = snapshot.startPath.map(xyz)
-        root["trail"] = snapshot.trail.map { ["x": Double($0.x), "z": Double($0.y)] }
+        root["trail"] = snapshot.trail.indices.map { i -> [String: Any] in
+            var entry: [String: Any] = ["x": Double(snapshot.trail[i].x), "z": Double(snapshot.trail[i].y)]
+            if i < snapshot.trailSeconds.count { entry["t"] = snapshot.trailSeconds[i] }
+            return entry
+        }
+        root["events"] = snapshot.events.map { event -> [String: Any] in
+            let kind: String
+            switch event.kind {
+            case .repeatRequest: kind = "repeat"
+            case .stop: kind = "stop"
+            case .targetChange: kind = "target_change"
+            }
+            return ["x": Double(event.positionXZ.x), "z": Double(event.positionXZ.y),
+                    "t": event.seconds, "kind": kind]
+        }
         root["rawPoints"] = snapshot.rawPoints.map { point -> [String: Any] in
             var entry = xyz(point.worldPosition)
             entry["walkable"] = point.walkability == .walkable
@@ -510,10 +565,11 @@ extension ViewController {
         guidanceStartedAt = CACurrentMediaTime()
         guidanceStartedDate = Date()
         guidanceMetrics = OGMGuidanceMetrics()
+        guidanceEvents = []
         arrivalOGMCapture = nil
         stateQueue.sync {
             ogmCaptureRequestedAt = CACurrentMediaTime()
-            guidanceWalk.start()
+            guidanceWalk.start(now: CACurrentMediaTime())
         }
     }
 
@@ -521,22 +577,42 @@ extension ViewController {
     func receiveOGMCapture(snapshot: OGMMapView.Snapshot, info: OGMCaptureInfo) {
         guard guidanceStartedAt != nil else { return }
         pendingOGMCapture = (snapshot, info)
-        OGMCaptureExporter.saveDraft(start: snapshot, arrival: nil, trail: [], info: info)
+        OGMCaptureExporter.saveDraft(start: snapshot, arrival: nil, trail: GuidanceTrail(), events: [], info: info)
     }
 
-    /// 到着と判定した瞬間の地図と、そこまでの軌跡を受け取る（到着し直したら新しい方で置き換える）
-    func receiveArrivalOGM(snapshot: OGMMapView.Snapshot, trail: [simd_float2]) {
+    /// 到着と判定した瞬間の地図と、そこまでの軌跡・出来事を受け取る（到着し直したら新しい方で置き換える）
+    func receiveArrivalOGM(snapshot: OGMMapView.Snapshot, trail: GuidanceTrail) {
         guard guidanceStartedAt != nil else { return }
-        arrivalOGMCapture = (snapshot, trail)
+        arrivalOGMCapture = (snapshot, trail, guidanceEvents)
         if let start = pendingOGMCapture {
-            OGMCaptureExporter.saveDraft(start: start.snapshot, arrival: snapshot, trail: trail, info: start.info)
+            OGMCaptureExporter.saveDraft(start: start.snapshot, arrival: snapshot, trail: trail,
+                                         events: guidanceEvents, info: start.info)
         }
     }
 
-    /// システムが到着と判定したときに呼ぶ。最初の到着判定までの時間だけを記録する
-    func noteGuidanceArrival() {
-        guard let startedAt = guidanceStartedAt, guidanceMetrics.arrivalSeconds == nil else { return }
-        guidanceMetrics.arrivalSeconds = CACurrentMediaTime() - startedAt
+    /// システムが到着と判定したときに呼ぶ。到着判定までの時間は最初の到着だけ、
+    /// 到着時の距離と向きのずれは最後の到着のもの（保存する地図と合わせる）を記録する
+    func noteGuidanceArrival(distance: Float?, yawDeg: Float?) {
+        guard let startedAt = guidanceStartedAt else { return }
+        if guidanceMetrics.arrivalSeconds == nil {
+            guidanceMetrics.arrivalSeconds = CACurrentMediaTime() - startedAt
+        }
+        guidanceMetrics.arrivalDistance = distance
+        guidanceMetrics.arrivalYawDeg = yawDeg
+    }
+
+    /// 誘導中の出来事を、今いる場所と一緒に記録する（画像の印にする）。誘導中でなければ何もしない
+    func noteGuidanceEvent(_ kind: OGMMapView.EventMarker.Kind) {
+        guard let startedAt = guidanceStartedAt else { return }
+        switch kind {
+        case .repeatRequest: guidanceMetrics.repeatCount += 1
+        case .stop: guidanceMetrics.stopCount += 1
+        case .targetChange: break // 回数は noteGuidanceTargetEvent で理由ごとに数える
+        }
+        guard let transform = sceneView.session.currentFrame?.camera.transform else { return }
+        guidanceEvents.append(OGMMapView.EventMarker(positionXZ: simd_float2(transform.columns.3.x, transform.columns.3.z),
+                                                     kind: kind,
+                                                     seconds: CACurrentMediaTime() - startedAt))
     }
 
     /// 案内先を失った（埋まった・見失った）回数を数える
@@ -553,6 +629,7 @@ extension ViewController {
         case .occupied: guidanceMetrics.lostOccupied += 1
         case .lostSight: guidanceMetrics.lostSight += 1
         }
+        noteGuidanceEvent(.targetChange)
     }
 
     /// 誘導が終わったときに呼ぶ（誘導中でなければ何もしない）。結果と指標を書き足して保存する
@@ -563,7 +640,7 @@ extension ViewController {
         guidanceStartedAt = nil
         guidanceStartedDate = nil
         var metrics = guidanceMetrics
-        let walk = stateQueue.sync { () -> (meters: Float, trail: [simd_float2]) in
+        let walk = stateQueue.sync { () -> (meters: Float, trail: GuidanceTrail) in
             ogmCaptureRequestedAt = nil
             let trail = guidanceWalk.trail
             return (guidanceWalk.stop(), trail)
@@ -576,6 +653,7 @@ extension ViewController {
             // 到着していれば、到着した瞬間までの軌跡（地図の自分の位置と合わせる）。していなければ終わりまで
             OGMCaptureExporter.saveFinal(start: capture.snapshot, arrival: arrival?.snapshot,
                                          trail: arrival?.trail ?? walk.trail,
+                                         events: arrival?.events ?? guidanceEvents,
                                          info: capture.info, outcome: outcome, metrics: metrics)
         } else {
             OGMCaptureExporter.appendResult(startedAt: startedDate, outcome: outcome, metrics: metrics, info: nil)

@@ -48,8 +48,8 @@ extension ViewController: ShortcutActionHandling {
                 handleAbortRequest()
             case .secondary:
                 abortConfirmationDeadline = nil
-                // 検証用：聞き直しの回数を数える
-                guidanceMetrics.repeatCount += 1
+                // 検証用：聞き直しの回数と場所を記録する
+                noteGuidanceEvent(.repeatRequest)
                 speakGuidanceNow()
             }
             return

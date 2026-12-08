@@ -13,6 +13,8 @@
 //   - 青い三角：自分の位置と向き
 //   - 検証用の画像（OGMCaptureExporter）だけ：誘導開始時の経路（赤い線）と、実際に歩いた軌跡（青い線）、
 //     スタート地点（白丸）。framing で、これらが全部入る向き・位置に地図を合わせる
+//   - 同じく画像だけ：軌跡の上に5秒ごとの点（10秒ごとに秒数）と、出来事の印
+//     （聞＝聞き直し、止＝「止まってください」、替＝案内先の切り替え）
 //
 //  表示は「投影の基底ベクトル（前方・右）」を差し替えるだけで2モードを表現する：
 //   - 進行方向が上（既定）：基底＝カメラの前方/右。地図が回る
@@ -27,6 +29,22 @@ final class OGMMapView: UIView {
     struct CameraPose {
         let forwardXZ: simd_float2 // 正規化済み
         let positionXZ: simd_float2
+    }
+
+    /// 検証用：誘導中の出来事と、それが起きた場所（画像だけに描く）
+    struct EventMarker {
+        enum Kind {
+            /// 聞き直し（背面タップ2回）
+            case repeatRequest
+            /// 「止まってください」（進んでいる途中で向きが大きくずれた）
+            case stop
+            /// 案内先の切り替え（埋まった・見失った）
+            case targetChange
+        }
+        let positionXZ: simd_float2
+        let kind: Kind
+        /// 誘導開始からの秒数
+        let seconds: TimeInterval
     }
 
     struct SeatMarker {
@@ -48,6 +66,10 @@ final class OGMMapView: UIView {
         var startPath: [simd_float3] = []
         /// 検証用：誘導中に実際に歩いた軌跡（水平面 x,z。画像だけに描く）
         var trail: [simd_float2] = []
+        /// 軌跡の各点の、誘導開始からの秒数（trail と同じ数）
+        var trailSeconds: [TimeInterval] = []
+        /// 検証用：誘導中の出来事（画像だけに描く）
+        var events: [EventMarker] = []
     }
 
     /// 地図の向きと位置を固定する（検証用の画像で使う）。設定すると、自分の位置・向きではなく、
@@ -81,6 +103,9 @@ final class OGMMapView: UIView {
     private static let unknownColor = UIColor.systemGray
     private static let pathColor = UIColor(red: 1.0, green: 0.0, blue: 0.1, alpha: 1.0)
     private static let trailColor = UIColor.systemBlue
+    /// 軌跡に時刻の点を打つ間隔[秒]と、秒数を書く間隔[秒]
+    private static let trailTickSeconds: TimeInterval = 5
+    private static let trailLabelSeconds: TimeInterval = 10
 
     private var snapshot = Snapshot()
 
@@ -201,7 +226,9 @@ final class OGMMapView: UIView {
         }
         drawPath(in: ctx, anchor: anchor, pose: pose)
         drawStartPathAndTrail(in: ctx, anchor: anchor, pose: pose)
+        drawTrailTicks(in: ctx, anchor: anchor, pose: pose)
         drawSeats(in: ctx, anchor: anchor, pose: pose)
+        drawEvents(in: ctx, anchor: anchor, pose: pose)
         drawSelfMarker(in: ctx, at: worldToScreen(pose.positionXZ, anchor: anchor, pose: pose), pose: pose)
         drawScaleBar(in: ctx, rect: rect)
     }
@@ -269,6 +296,51 @@ final class OGMMapView: UIView {
             label.draw(at: CGPoint(x: start.x + 10, y: start.y - 8),
                        withAttributes: [.font: UIFont.boldSystemFont(ofSize: 12), .foregroundColor: Self.trailColor,
                                         .backgroundColor: UIColor.white.withAlphaComponent(0.8)])
+        }
+    }
+
+    /// 検証用：軌跡の上に trailTickSeconds ごとの点を打つ（trailLabelSeconds ごとに秒数）。
+    /// 軌跡の点は動いたときだけ足しているので、時刻の間を位置で補間する。点が詰まっている所＝ゆっくり・止まっていた
+    private func drawTrailTicks(in ctx: CGContext, anchor: CGPoint, pose: CameraPose) {
+        let points = snapshot.trail, seconds = snapshot.trailSeconds
+        guard points.count >= 2, seconds.count == points.count, let last = seconds.last else { return }
+        var tick = Self.trailTickSeconds
+        var index = 1
+        while tick <= last {
+            while index < seconds.count && seconds[index] < tick { index += 1 }
+            guard index < seconds.count else { break }
+            let t0 = seconds[index - 1], t1 = seconds[index]
+            let ratio = t1 > t0 ? Float((tick - t0) / (t1 - t0)) : 0
+            let world = points[index - 1] + (points[index] - points[index - 1]) * max(0, min(1, ratio))
+            let p = worldToScreen(world, anchor: anchor, pose: pose)
+            fillCircle(ctx, at: p, radius: 3.5, color: .white)
+            if tick.truncatingRemainder(dividingBy: Self.trailLabelSeconds) == 0 {
+                ("\(Int(tick))s" as NSString).draw(at: CGPoint(x: p.x + 5, y: p.y + 2),
+                                                   withAttributes: [.font: UIFont.boldSystemFont(ofSize: 10),
+                                                                    .foregroundColor: Self.trailColor,
+                                                                    .backgroundColor: UIColor.white.withAlphaComponent(0.7)])
+            }
+            tick += Self.trailTickSeconds
+        }
+    }
+
+    /// 検証用：出来事の印（聞＝聞き直し、止＝「止まってください」、替＝案内先の切り替え）
+    private func drawEvents(in ctx: CGContext, anchor: CGPoint, pose: CameraPose) {
+        for event in snapshot.events {
+            let text: String
+            let color: UIColor
+            switch event.kind {
+            case .repeatRequest: text = "聞"; color = .systemPurple
+            case .stop: text = "止"; color = .systemRed
+            case .targetChange: text = "替"; color = .brown
+            }
+            let p = worldToScreen(event.positionXZ, anchor: anchor, pose: pose)
+            fillCircle(ctx, at: p, radius: 9, color: color)
+            let attributes: [NSAttributedString.Key: Any] = [.font: UIFont.boldSystemFont(ofSize: 11),
+                                                             .foregroundColor: UIColor.white]
+            let size = (text as NSString).size(withAttributes: attributes)
+            (text as NSString).draw(at: CGPoint(x: p.x - size.width / 2, y: p.y - size.height / 2),
+                                    withAttributes: attributes)
         }
     }
 
@@ -350,10 +422,13 @@ final class OGMMapView: UIView {
         let noteAttributes: [NSAttributedString.Key: Any] = [.font: UIFont.systemFont(ofSize: 10),
                                                              .foregroundColor: UIColor.black]
         let note = scaleBarNote as NSString
-        let noteWidth = scaleBarNote.isEmpty ? 0 : note.size(withAttributes: noteAttributes).width
+        // 説明は複数行でもよい（改行で区切る）
+        let noteSize = scaleBarNote.isEmpty ? .zero
+            : note.boundingRect(with: CGSize(width: 1000, height: 200), options: [.usesLineFragmentOrigin],
+                                attributes: noteAttributes, context: nil).size
         let background = CGRect(x: left - 8, y: top + 4,
-                                width: max(barLength + 30, noteWidth) + 16,
-                                height: scaleBarNote.isEmpty ? 28 : 42)
+                                width: max(barLength + 30, ceil(noteSize.width)) + 16,
+                                height: scaleBarNote.isEmpty ? 28 : 32 + ceil(noteSize.height))
         ctx.setFillColor(UIColor.white.withAlphaComponent(0.85).cgColor)
         ctx.fill(background)
 
@@ -369,7 +444,8 @@ final class OGMMapView: UIView {
         ctx.strokePath()
         ("1m" as NSString).draw(at: CGPoint(x: left + barLength + 6, y: barY - 9), withAttributes: labelAttributes)
         if !scaleBarNote.isEmpty {
-            note.draw(at: CGPoint(x: left, y: barY + 5), withAttributes: noteAttributes)
+            note.draw(with: CGRect(x: left, y: barY + 5, width: ceil(noteSize.width) + 1, height: ceil(noteSize.height) + 1),
+                      options: [.usesLineFragmentOrigin], attributes: noteAttributes, context: nil)
         }
     }
 

@@ -102,6 +102,8 @@ extension ViewController {
             if enteredFinalApproach { needsFullGuidanceSentence = true }
             if guidanceStep == .walking {
                 guidanceStep = .turning
+                // 検証用：「止まってください」の回数と場所を記録する
+                noteGuidanceEvent(.stop)
                 let side = Self.sidePhrase(guidance.yawDeg)
                 speakGuidanceTransition(guidance.isBehind
                                         ? "止まってください。空席はすぐ後ろです。\(side)へ、ゆっくり向きを変えてください。"
@@ -120,6 +122,8 @@ extension ViewController {
         case .walking:
             guard absYaw > Self.guidanceAlignExitDeg else { return }
             guidanceStep = .turning
+            // 検証用：「止まってください」の回数と場所を記録する
+            noteGuidanceEvent(.stop)
             let side = Self.sidePhrase(guidance.yawDeg)
             speakGuidanceTransition(guidance.isBehind
                                     ? "止まってください。後ろです。\(side)へ向きを変えてください。"
