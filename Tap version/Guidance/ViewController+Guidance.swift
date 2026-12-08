@@ -184,23 +184,67 @@ extension ViewController {
 
     /// 状況確認の終了：結果を読み上げる。床を一度も推定できていなければ、空席の有無を判断できない
     /// （座面の推定に床の高さが必要なため、空席があっても0席になる）ので、「空席なし」とは言わずにやり直す
+    ///
+    /// 結果の方向（「2時方向」「右側に2席」）は、計算した瞬間に向いている方向が基準になる。見回している途中で
+    /// 計算すると、どちらを向いていたときの方向か利用者に分からず、言い終わるまでの間にも向きが変わってしまう。
+    /// そこで、まず「止まってください。」と言い、言い終わって体の向きが落ち着いてから計算して読み上げる。
+    /// その間は計測中のまま扱う（背面タップ2回は「計測中です」、3回は何もしない）
     private func finishSituationCheck() {
-        stateQueue.sync {
-            isSituationCheckInProgress = false
-        }
-
-        guard let result = makeSituationResult() else {
-            interruptAndSpeak(
-                text: "周囲の床を確認できなかったため、空席を数えられませんでした。もう一度確認します。少し離れた床が見えるように、ゆっくり周囲を見回してください。",
-                rate: AVSpeechUtteranceDefaultSpeechRate * 1.1,
-                pitch: 0.9,
-                volume: 1.0
-            )
-            startSituationCheckIfNeeded(announcesStart: false)
+        // 床を一度も推定できていなければ、止まってもらわずにやり直す
+        let floorKnown = stateQueue.sync { latestFloorY != nil }
+        guard floorKnown else {
+            restartSituationCheckWithoutFloor()
             return
         }
 
-        speakSituationResult(result, soundEffect: true)
+        interruptAndSpeak(text: "止まってください。", soundEffect: true)
+        let stopRequestedAt = CACurrentMediaTime()
+        situationCheckTimer?.invalidate()
+        situationCheckTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] timer in
+            guard let self = self else {
+                timer.invalidate()
+                return
+            }
+            // 発話が始まる前に「話し終わった」と見なさないよう、少し待ってから見る
+            guard CACurrentMediaTime() - stopRequestedAt >= Self.situationStopMinimumWait,
+                  !self.speechOutput.isBusy,
+                  self.speechOutput.secondsSinceLastSpeech >= Self.situationResultSettleDelay else { return }
+            timer.invalidate()
+            self.situationCheckTimer = nil
+            self.speakSituationResultAfterStop()
+        }
+    }
+
+    /// 「止まってください。」を言い終わってから、結果の方向を計算するまでに待つ秒数（体の向きが落ち着くまで）
+    static let situationResultSettleDelay: TimeInterval = 0.5
+    /// 「止まってください。」と言ってから、話し終わったかを見始めるまでの最短の秒数
+    static let situationStopMinimumWait: TimeInterval = 0.3
+
+    /// 止まってもらったあと：今向いている方向を基準に結果を作って読み上げる
+    private func speakSituationResultAfterStop() {
+        stateQueue.sync {
+            isSituationCheckInProgress = false
+        }
+        guard let result = makeSituationResult() else {
+            restartSituationCheckWithoutFloor()
+            return
+        }
+        // 直前の「止まってください。」に効果音を付けているので、結果には付けない
+        speakSituationResult(result, soundEffect: false)
+    }
+
+    /// 床を確認できなかったので、空席を数えずに状況確認をやり直す
+    private func restartSituationCheckWithoutFloor() {
+        stateQueue.sync {
+            isSituationCheckInProgress = false
+        }
+        interruptAndSpeak(
+            text: "周囲の床を確認できなかったため、空席を数えられませんでした。もう一度確認します。少し離れた床が見えるように、ゆっくり周囲を見回してください。",
+            rate: AVSpeechUtteranceDefaultSpeechRate * 1.1,
+            pitch: 0.9,
+            volume: 1.0
+        )
+        startSituationCheckIfNeeded(announcesStart: false)
     }
 
     /// 状況確認の結果を、今の空席と今向いている方向から作る。床を一度も推定できていなければ nil
