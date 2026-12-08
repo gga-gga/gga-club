@@ -19,6 +19,8 @@ struct TargetGuidance {
     let seatYawDeg: Float
     /// 経路に沿って案内しているか（false＝経路が無く空席の方向を直接案内している）
     let followsPath: Bool
+    /// 案内する方向の点（経路の次に向かう点、無ければ空席）。立体音響案内で音を置く
+    let aimPoint: simd_float3
     /// 空席までの水平距離[m]
     let distance: Float
     /// 席のすぐ近くまで来たが、まだ空席の方を向いていない。経路ではなく空席そのものの方向を案内し、
@@ -34,9 +36,11 @@ struct TargetGuidance {
         if let steeringPoint, !isFinalApproach {
             yawDeg = GuidanceMath.yawAngleDeg(to: steeringPoint, cameraTransform: cameraTransform)
             followsPath = true
+            aimPoint = steeringPoint
         } else {
             yawDeg = seatYawDeg
             followsPath = false
+            aimPoint = target.worldPosition
         }
         let camera = cameraTransform.columns.3
         distance = simd_length(simd_float2(target.worldPosition.x - camera.x,
@@ -57,7 +61,9 @@ extension ViewController {
 
     /// メインスレッドから呼ぶ。案内中で、到着パネル・終了処理中でないときだけ振動させる
     func updateDirectionHaptics(for guidance: TargetGuidance?) {
-        guard !isGuidancePaused,
+        // 立体音響案内では振動を使わない（音の効果だけを見るため）
+        guard guidanceMode == .speech,
+              !isGuidancePaused,
               !isFinishingNavigation,
               !isAwaitingArrivalDecision,
               let guidance else {
@@ -287,6 +293,7 @@ extension ViewController {
     func returnToSituationCheck() {
         // 検証用：誘導中に空席が見つからず確認に戻ったなら、そのように記録する（誘導中でなければ何もしない）
         recordGuidanceEnd { .returnedToCheck(seconds: $0) }
+        endSpatialGuidance()
         isGuidancePaused = true
         abortConfirmationDeadline = nil
         noSeatMonitor.reset()

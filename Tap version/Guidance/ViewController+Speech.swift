@@ -189,8 +189,10 @@ extension ViewController {
 
     /// 誘導開始の案内（背面タップへの応答なので効果音なし）。言い終わってから方向の案内が始まる。
     /// 操作の説明（2回で聞き直し・3回で中断）は長くなるので言わない（利用ガイドで事前に伝える）
-    func speakGuidanceStart() {
-        interruptAndSpeak(text: "空席への誘導を開始します。", soundEffect: false)
+    /// - Parameter fellBackToSpeech: 立体音響案内を選んでいたが、イヤホンが無いので通常案内にしたか
+    func speakGuidanceStart(fellBackToSpeech: Bool = false) {
+        let prefix = fellBackToSpeech ? "イヤホンが接続されていないため、通常案内で誘導します。" : ""
+        interruptAndSpeak(text: prefix + "空席への誘導を開始します。", soundEffect: false)
     }
 
     /// 案内先を失った・切り替えたことを、理由と合わせて伝える

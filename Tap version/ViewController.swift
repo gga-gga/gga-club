@@ -58,6 +58,12 @@ final class ViewController: UIViewController, ARSCNViewDelegate {
     var displayOrientation: UIInterfaceOrientation = .portrait // 同上（画面座標への変換に使う）
 
     var isGuidancePaused = true
+    // 今の誘導の方向の伝え方（誘導開始時に、開始画面の選択とイヤホンの有無で決める。ViewController+SpatialGuidance）
+    var guidanceMode: GuidanceMode = .speech
+    // 検証用：結果に書く案内の種類と音の設定
+    var guidanceModeRecord = GuidanceMode.speech.displayName
+    // 立体音響案内の音（立体音響案内で誘導している間だけある）
+    var spatialSession: SpatialGuidanceSession?
 
     // MARK: - CoreML / Vision
     let dispatchQueueML = DispatchQueue(label: "com.hw.dispatchqueueml")
@@ -351,6 +357,8 @@ final class ViewController: UIViewController, ARSCNViewDelegate {
             // 到着した周期は振動も方向の案内も出さない（到着の知らせを優先する。
             // beginArrivalDecision は isAwaitingArrivalDecision を次の周回で立てるので、ここで止めておく）
             self.updateDirectionHaptics(for: step.shouldBeginArrival ? nil : guidance)
+            // 立体音響案内：音を置く点を渡す（到着した周期は止める）。通常案内なら何もしない
+            self.updateSpatialGuidance(step.shouldBeginArrival ? nil : guidance)
 
             guard !self.isGuidancePaused else { return }
             // 検証用：案内先を失った（埋まった・見失った）回数を数える
@@ -359,7 +367,8 @@ final class ViewController: UIViewController, ARSCNViewDelegate {
             // 案内先が変わったことを伝えた直後は、その発話を優先する（次の周期から案内先を読み上げる）
             switch step.targetEvent {
             case .unchanged, .selected:
-                if let guidance, !step.shouldBeginArrival {
+                // 立体音響案内では、方向は音で伝える（約30回/秒の更新。ViewController+SpatialGuidance）
+                if let guidance, !step.shouldBeginArrival, self.guidanceMode == .speech {
                     // 向きが合った・外れたら、まずそれを伝える（向きを合わせてから進む案内）
                     self.updateGuidanceStep(for: guidance)
                     self.speak(guidance: guidance)
@@ -385,6 +394,7 @@ final class ViewController: UIViewController, ARSCNViewDelegate {
     func prepareForExit() {
         // 検証用：誘導の途中で画面を離れるなら「未完了」として記録する（終了・中断で記録済みなら何もしない）
         recordGuidanceEnd { .unfinished(seconds: $0) }
+        endSpatialGuidance()
 
         // 終了処理中
         isFinishingNavigation = true
@@ -451,6 +461,7 @@ final class ViewController: UIViewController, ARSCNViewDelegate {
     func finishAtArrival() {
         // 検証用：誘導開始からここ（到着後の背面タップ3回）までを完了時間として記録する
         recordGuidanceEnd { .completed(seconds: $0) }
+        endSpatialGuidance()
 
         // 終了処理中フラグON（この間は他の案内は一切禁止）
         isFinishingNavigation = true
@@ -481,6 +492,8 @@ final class ViewController: UIViewController, ARSCNViewDelegate {
         }
         // 検証用：完了時間の計測を始め、誘導を始めた瞬間の OGM を保存させる（OGMCaptureExporter）
         beginGuidanceRecord()
+        // 開始画面で選んだ案内の種類で誘導する（立体音響案内でイヤホンが無ければ通常案内にする）
+        let fellBackToSpeech = beginGuidanceMode()
         isGuidancePaused = false
         abortConfirmationDeadline = nil
         stopSituationCheck()
@@ -489,7 +502,7 @@ final class ViewController: UIViewController, ARSCNViewDelegate {
 
         // 開始の案内を先に話す。方向の案内は、これを言い終わってから始まる（speak(guidance:) が待つ）。
         // 以前は 1.5秒遅れて話していたため、先に始まった方向の案内を途中で止めていた
-        speakGuidanceStart()
+        speakGuidanceStart(fellBackToSpeech: fellBackToSpeech)
     }
 
     /// 到着：振動で知らせ、「終了（3回）／続ける（2回）」の選択を背面タップで待つ

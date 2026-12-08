@@ -64,6 +64,8 @@ struct OGMCaptureInfo {
     let availableSeatCount: Int
     let personCount: Int
     let trackingText: String
+    /// 案内の種類と音の設定（例：「立体音響案内（立体音響・倍音ビープ・頭の向き：使う）」）。メインスレッドで入れる
+    var guidanceMode = ""
 }
 
 /// 誘導中に歩いた軌跡（水平面 x,z）と、各点の誘導開始からの秒数
@@ -186,7 +188,7 @@ enum OGMCaptureOutcome {
 enum OGMCaptureExporter {
     /// 画像の大きさ[pt]（2倍の画素数で保存する）。縮尺は、全体が入るように画像ごとに決める（framing）
     private static let imageSize = CGSize(width: 600, height: 900)
-    private static let headerHeight: CGFloat = 156
+    private static let headerHeight: CGFloat = 172
     /// 物差しの下地の高さ（地図は、ヘッダーと物差しの下の範囲に収める）
     private static let rulerHeight: CGFloat = 66
     /// 全体を入れるために縮尺を変える範囲[pt/m]と、地図の周りに残す余白[m]・最小の幅[m]
@@ -242,12 +244,12 @@ enum OGMCaptureExporter {
         if canSaveToPhotos {
             UIImageWriteToSavedPhotosAlbum(image, nil, nil, nil)
         }
-        appendResult(startedAt: info.date, outcome: outcome, metrics: metrics, info: info)
+        appendResult(startedAt: info.date, outcome: outcome, metrics: metrics, info: info, guidanceMode: info.guidanceMode)
     }
 
     /// 一覧に1行足す（地図を取る前に誘導が終わったときは info が nil）
     static func appendResult(startedAt: Date, outcome: OGMCaptureOutcome,
-                             metrics: OGMGuidanceMetrics, info: OGMCaptureInfo?) {
+                             metrics: OGMGuidanceMetrics, info: OGMCaptureInfo?, guidanceMode: String) {
         func meters(_ value: Float?) -> String { value.map { String(format: "%.2f", $0) } ?? "" }
         let ratio = detourRatio(walked: metrics.walkedMeters, path: info?.pathLength)
         let cells: [String] = [
@@ -269,7 +271,8 @@ enum OGMCaptureExporter {
             info == nil ? "" : "OGM_" + fileStamp(startedAt) + ".png",
             String(metrics.stopCount),
             meters(metrics.arrivalDistance),
-            metrics.arrivalYawDeg.map { String(format: "%+.0f", $0) } ?? ""
+            metrics.arrivalYawDeg.map { String(format: "%+.0f", $0) } ?? "",
+            guidanceMode
         ]
         let line = cells.map { $0.replacingOccurrences(of: ",", with: " ") }.joined(separator: ",") + "\n"
         DispatchQueue.global(qos: .utility).async {
@@ -295,7 +298,7 @@ enum OGMCaptureExporter {
         let url = try captureFolder().appendingPathComponent("results.csv")
         let header = "\u{FEFF}開始時刻,結果,秒,到着判定までの秒,聞き直し,案内先の切り替え,うち埋まった,うち見失った,"
             + "歩いた距離(m),開始時の経路(m),歩いた距離÷経路,空席(確定),人,案内先までの距離(m),経路の状態,画像,"
-            + "止まっての回数,到着時の距離(m),到着時の向きのずれ(度・右が+)\n"
+            + "止まっての回数,到着時の距離(m),到着時の向きのずれ(度・右が+),案内の種類\n"
         // 小さいファイルなので、読み込んで1行足して書き戻す
         var data = (try? Data(contentsOf: url)) ?? Data(header.utf8)
         data.append(Data(line.utf8))
@@ -452,6 +455,9 @@ enum OGMCaptureExporter {
             start += String(format: "　床 y=%.2f", floorY)
         }
         lines.append((start + "　追跡: " + info.trackingText, .systemFont(ofSize: 11), .white))
+        if !info.guidanceMode.isEmpty {
+            lines.append(("案内：" + info.guidanceMode, .boldSystemFont(ofSize: 12), .white))
+        }
 
         var y: CGFloat = 8
         for (text, font, color) in lines {
@@ -479,6 +485,7 @@ enum OGMCaptureExporter {
             "availableSeatCount": info.availableSeatCount,
             "personCount": info.personCount,
             "tracking": info.trackingText,
+            "guidanceMode": info.guidanceMode,
             "cellSize": Double(snapshot.cellSize),
             "note": "座標は ARKit の世界座標（m）。y が上。セルの中心は ((x+0.5)*cellSize, (z+0.5)*cellSize)。score が 0 以下なら占有"
         ]
@@ -576,6 +583,8 @@ extension ViewController {
     /// 描画スレッドで取った、誘導開始時の地図（と経路）を受け取る。誘導がもう終わっていれば捨てる
     func receiveOGMCapture(snapshot: OGMMapView.Snapshot, info: OGMCaptureInfo) {
         guard guidanceStartedAt != nil else { return }
+        var info = info
+        info.guidanceMode = guidanceModeRecord
         pendingOGMCapture = (snapshot, info)
         OGMCaptureExporter.saveDraft(start: snapshot, arrival: nil, trail: GuidanceTrail(), events: [], info: info)
     }
@@ -656,7 +665,8 @@ extension ViewController {
                                          events: arrival?.events ?? guidanceEvents,
                                          info: capture.info, outcome: outcome, metrics: metrics)
         } else {
-            OGMCaptureExporter.appendResult(startedAt: startedDate, outcome: outcome, metrics: metrics, info: nil)
+            OGMCaptureExporter.appendResult(startedAt: startedDate, outcome: outcome, metrics: metrics, info: nil,
+                                            guidanceMode: guidanceModeRecord)
         }
     }
 }

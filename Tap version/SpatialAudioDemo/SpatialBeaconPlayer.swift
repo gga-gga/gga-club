@@ -157,8 +157,9 @@ final class SpatialBeaconPlayer: @unchecked Sendable {
         alignedPing = Self.makePing(tone: tone, aligned: true, format: format)
     }
 
-    /// 音を1つ作る。向きが合っているときの音は、高く短く（雑音パルスは短く）する
-    private static func makePing(tone: Tone, aligned: Bool, format: AVAudioFormat) -> AVAudioPCMBuffer? {
+    /// 音を1つ作る。向きが合っているときの音は、高く短く（雑音パルスは短く）する。
+    /// 立体音響案内（SpatialGuidancePlayer）の途切れた音にも使う
+    static func makePing(tone: Tone, aligned: Bool, format: AVAudioFormat) -> AVAudioPCMBuffer? {
         switch tone {
         case .beep:
             // 1つの高さだけの音（正弦波）
