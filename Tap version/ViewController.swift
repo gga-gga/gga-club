@@ -89,8 +89,12 @@ final class ViewController: UIViewController, ARSCNViewDelegate {
     // 終了処理中（「お疲れ様でした」再生〜画面を閉じるまで）は true
     var isFinishingNavigation = false
 
-    // [ARRIVAL] 到着とみなす案内先までの水平距離（m）
-    let arrivalThresholdMeters: Float = 1.3
+    // [ARRIVAL] 到着とみなす案内先までの水平距離（m）。胸のスマートフォンから座面の中心まで。
+    // 障害物を回り込めるようになり、席の近くまで安全に案内できるので 1.3 → 0.9 に縮めた
+    // （0.9m なら座面の手前の縁まで約0.65m＝一歩ほどで手が届く）。
+    // 経路の終点は「椅子のまわりの通れない範囲（0.30m）のすぐ外」で、座面の中心から約0.6〜0.7m なので、
+    // これより小さくすると、経路の終わりまで歩いても到着にならないことがある
+    let arrivalThresholdMeters: Float = 0.9
     var askExitOnArrivalEnabled: Bool = true
 
     // ======= 空席なし監視用（Timerベース） =======
