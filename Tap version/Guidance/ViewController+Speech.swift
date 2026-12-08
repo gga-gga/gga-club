@@ -93,6 +93,24 @@ extension ViewController {
     /// 方向と距離の案内を出す前に毎回呼ぶ。段階を更新し、切り替わったらすぐに伝える
     func updateGuidanceStep(for guidance: TargetGuidance) {
         if isFinishingNavigation || isAwaitingArrivalDecision || isGuidancePaused { return }
+
+        // 席のすぐ近く（到着の距離以内）なのに、まだ空席の方を向いていない：
+        // 進む案内はやめて、空席の方へ向きを変えてもらう（向きが合えば到着になるので「正面です」は言わない）
+        let enteredFinalApproach = guidance.isFinalApproach && !wasInFinalApproach
+        wasInFinalApproach = guidance.isFinalApproach
+        if guidance.isFinalApproach {
+            if enteredFinalApproach { needsFullGuidanceSentence = true }
+            if guidanceStep == .walking {
+                guidanceStep = .turning
+                let side = Self.sidePhrase(guidance.yawDeg)
+                speakGuidanceTransition(guidance.isBehind
+                                        ? "止まってください。空席はすぐ後ろです。\(side)へ、ゆっくり向きを変えてください。"
+                                        : "止まってください。空席はすぐ近くです。\(side)へ向きを変えてください。")
+                needsFullGuidanceSentence = false
+            }
+            return
+        }
+
         let absYaw = abs(guidance.yawDeg)
         switch guidanceStep {
         case .turning:
@@ -134,6 +152,18 @@ extension ViewController {
         let absYaw = abs(guidance.yawDeg)
         let side = Self.sidePhrase(guidance.yawDeg)
         let distance = GuidanceMath.distancePhrase(fromMeters: guidance.distance)
+
+        // 席のすぐ近く：進む案内はせず、空席そのものの方へ向きを変えてもらう（向きが合えば到着）
+        if guidance.isFinalApproach {
+            if guidance.isBehind {
+                return short ? "後ろです、\(side)へ" : "空席はすぐ後ろです。\(side)へ、ゆっくり向きを変えてください。"
+            }
+            if absYaw < 30 {
+                return short ? "少し\(side)へ" : "空席はすぐ近くです。少し\(side)へ向きを変えてください。"
+            }
+            let direction = GuidanceMath.directionPhrase(fromYawDeg: guidance.yawDeg) ?? ""
+            return short ? "\(side)へ" : "空席は\(direction)、すぐ近くです。\(side)へ向きを変えてください。"
+        }
 
         switch guidanceStep {
         case .turning:
@@ -200,7 +230,8 @@ extension ViewController {
 
     func speakArrivalGuide() {
         if isGuidancePaused { return }
-        interruptAndSpeak(text: "空席に到着しました。ナビを終了するには背面を3回、案内を続けるには背面を2回タップしてください。")
+        // 到着は空席の方を向いたときだけ判定するので、正面に空席があることも伝える
+        interruptAndSpeak(text: "空席に到着しました。正面が空席です。ナビを終了するには背面を3回、案内を続けるには背面を2回タップしてください。")
     }
 
     /// 到着時の終了（背面タップへの応答なので効果音なし）

@@ -18,6 +18,8 @@ struct TrackingStepResult {
     /// 確定済みのトラック（3Dラベル・一覧表示用）
     var confirmedTracks: [Track] = []
     var shouldBeginArrival = false
+    /// 席のすぐ近くまで来たが、まだ空席の方を向いていない（経路ではなく空席の方へ向きを変えてもらう）
+    var isFinalApproach = false
     /// 確定済みで空席と判定されている席の数（重複なし）
     var availableSeatCount = 0
     /// 直近の推論で1画面に映った人数と、状況確認中のその最大値
@@ -26,8 +28,9 @@ struct TrackingStepResult {
 }
 
 extension ViewController {
-    func runTrackingStep(now: TimeInterval, cameraPosition: simd_float3) -> TrackingStepResult {
-        stateQueue.sync { () -> TrackingStepResult in
+    func runTrackingStep(now: TimeInterval, cameraTransform: simd_float4x4) -> TrackingStepResult {
+        let cameraPosition = simd_float3(cameraTransform.columns.3.x, cameraTransform.columns.3.y, cameraTransform.columns.3.z)
+        return stateQueue.sync { () -> TrackingStepResult in
             var result = TrackingStepResult()
 
             seatTracker.prune(now: now)
@@ -36,16 +39,32 @@ extension ViewController {
             if !isGuidancePaused {
                 result.targetEvent = seatTracker.updateTarget(from: cameraPosition, now: now)
             }
+            // 案内先が変わったら、席のすぐ近くの案内もやめる（新しい席までの距離で決め直す）
+            if case .unchanged = result.targetEvent {} else { isInFinalApproach = false }
 
             // 到着判定は案内中の案内先だけ。一度到着したら同じ席では繰り返さない
-            // （状況確認中に近くにいただけで「到着済み」にしてしまわないよう、案内中に限る）
-            if !isGuidancePaused, let target = seatTracker.target, !target.arrivalAnnounced,
-               horizontalDistance(from: cameraPosition, to: target) <= arrivalThresholdMeters {
-                seatTracker.markArrivalAnnounced(target.id)
-                if askExitOnArrivalEnabled {
-                    result.shouldBeginArrival = true
+            // （状況確認中に近くにいただけで「到着済み」にしてしまわないよう、案内中に限る）。
+            // 到着したときに空席の方を向いているよう、近づいただけでなく、空席がほぼ正面に見えていることも条件にする。
+            // 近いのに空席の方を向いていなければ、経路ではなく空席の方へ向きを変えてもらう（isFinalApproach）
+            if !isGuidancePaused, let target = seatTracker.target, !target.arrivalAnnounced {
+                let distance = horizontalDistance(from: cameraPosition, to: target)
+                if distance <= arrivalThresholdMeters {
+                    isInFinalApproach = true
+                } else if distance > arrivalThresholdMeters + finalApproachExitMarginMeters {
+                    isInFinalApproach = false
                 }
+                let seatYaw = GuidanceMath.yawAngleDeg(to: target.worldPosition, cameraTransform: cameraTransform)
+                if distance <= arrivalThresholdMeters, abs(seatYaw) <= arrivalFacingToleranceDeg {
+                    seatTracker.markArrivalAnnounced(target.id)
+                    isInFinalApproach = false
+                    if askExitOnArrivalEnabled {
+                        result.shouldBeginArrival = true
+                    }
+                }
+            } else {
+                isInFinalApproach = false
             }
+            result.isFinalApproach = isInFinalApproach
 
             result.target = seatTracker.target
             result.confirmedTracks = seatTracker.confirmedTracks

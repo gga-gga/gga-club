@@ -78,6 +78,8 @@ final class ViewController: UIViewController, ARSCNViewDelegate {
     var guidanceStep: GuidanceStep = .turning
     // いま話しているのが方向の案内か（向きが合ったなどの短い知らせは、方向の案内にだけ割り込む）
     var isSpeakingGuidanceLine = false
+    // 直前の案内が「席のすぐ近くで、空席の方へ向きを変える」案内だったか（メインスレッド。入った瞬間を知るため）
+    var wasInFinalApproach = false
     // 誘導中の中断の確認：この時刻までにもう一度3回タップされたら中断する（ViewController+BackTap）
     var abortConfirmationDeadline: TimeInterval?
     // 到着後、「終了／続ける」の背面タップを待っているとき true
@@ -95,6 +97,14 @@ final class ViewController: UIViewController, ARSCNViewDelegate {
     // 経路の終点は「椅子のまわりの通れない範囲（0.30m）のすぐ外」で、座面の中心から約0.6〜0.7m なので、
     // これより小さくすると、経路の終わりまで歩いても到着にならないことがある
     let arrivalThresholdMeters: Float = 0.9
+    // [ARRIVAL] 到着とみなすには、空席そのものがこの角度以内（ほぼ正面）に見えていること[deg]。
+    // 到着したときに空席の方を向いているようにするため。0.9m 先で 15° ずれると横に約0.24m（座面の半分ほど）
+    let arrivalFacingToleranceDeg: Float = 15
+    // 席のすぐ近く（arrivalThresholdMeters 以内）に入ったら、経路ではなく空席そのものの方へ向きを変えてもらう。
+    // 境目で案内が行き来しないよう、この距離だけ離れるまでは、その案内を続ける[m]
+    let finalApproachExitMarginMeters: Float = 0.2
+    // 席のすぐ近くで、空席の方へ向きを変えてもらっている途中か（stateQueue で読み書き）
+    var isInFinalApproach = false
     var askExitOnArrivalEnabled: Bool = true
 
     // ======= 空席なし監視用（Timerベース） =======
@@ -258,14 +268,16 @@ final class ViewController: UIViewController, ARSCNViewDelegate {
 
         // ここ（描画スレッド）では計算だけを行い、読み上げ・振動・画面表示はメインスレッドで行う
         // トラックの時刻は推論側と同じ時計（CACurrentMediaTime）で扱う
-        let step = runTrackingStep(now: CACurrentMediaTime(), cameraPosition: cameraPosition)
+        let step = runTrackingStep(now: CACurrentMediaTime(), cameraTransform: m)
         updateTrackNodes(confirmedTracks: step.confirmedTracks, targetID: step.target?.id)
 
-        // 案内先までの経路（OGM と同じ描画スレッドで計画する）。読み上げ・振動は経路の「次に向かう点」の方向
+        // 案内先までの経路（OGM と同じ描画スレッドで計画する）。読み上げ・振動は経路の「次に向かう点」の方向。
+        // 席のすぐ近くでは、経路ではなく空席そのものの方向（向きを合わせれば到着）
         let plan = planPath(toward: step.target, cameraTransform: m)
         pathVisualizer.update(path: plan.path, steeringPoint: plan.steeringPoint)
         let guidance = step.target.map {
-            TargetGuidance(target: $0, cameraTransform: m, steeringPoint: plan.steeringPoint)
+            TargetGuidance(target: $0, cameraTransform: m, steeringPoint: plan.steeringPoint,
+                           isFinalApproach: step.isFinalApproach)
         }
         // OGM の地図を表示しているときだけ、地図の描画データを作る
         let mapSnapshot: OGMMapView.Snapshot? = isShowingOGMMap
@@ -321,7 +333,9 @@ final class ViewController: UIViewController, ARSCNViewDelegate {
                 self.ogmMapView.update(mapSnapshot)
             }
             self.updateTrackingStabilityNotice(quality: trackingQuality, now: CACurrentMediaTime())
-            self.updateDirectionHaptics(for: guidance)
+            // 到着した周期は振動も方向の案内も出さない（到着の知らせを優先する。
+            // beginArrivalDecision は isAwaitingArrivalDecision を次の周回で立てるので、ここで止めておく）
+            self.updateDirectionHaptics(for: step.shouldBeginArrival ? nil : guidance)
 
             guard !self.isGuidancePaused else { return }
             // 検証用：案内先を失った（埋まった・見失った）回数を数える
@@ -330,7 +344,7 @@ final class ViewController: UIViewController, ARSCNViewDelegate {
             // 案内先が変わったことを伝えた直後は、その発話を優先する（次の周期から案内先を読み上げる）
             switch step.targetEvent {
             case .unchanged, .selected:
-                if let guidance {
+                if let guidance, !step.shouldBeginArrival {
                     // 向きが合った・外れたら、まずそれを伝える（向きを合わせてから進む案内）
                     self.updateGuidanceStep(for: guidance)
                     self.speak(guidance: guidance)

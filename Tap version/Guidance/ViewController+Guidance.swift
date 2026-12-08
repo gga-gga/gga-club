@@ -21,13 +21,17 @@ struct TargetGuidance {
     let followsPath: Bool
     /// 空席までの水平距離[m]
     let distance: Float
+    /// 席のすぐ近くまで来たが、まだ空席の方を向いていない。経路ではなく空席そのものの方向を案内し、
+    /// 進む案内はしない（向きが合えば到着になる）
+    let isFinalApproach: Bool
 
     var isBehind: Bool { abs(yawDeg) >= 90 }
 
-    init(target: Track, cameraTransform: simd_float4x4, steeringPoint: simd_float3?) {
+    init(target: Track, cameraTransform: simd_float4x4, steeringPoint: simd_float3?, isFinalApproach: Bool) {
         trackID = target.id
+        self.isFinalApproach = isFinalApproach
         seatYawDeg = GuidanceMath.yawAngleDeg(to: target.worldPosition, cameraTransform: cameraTransform)
-        if let steeringPoint {
+        if let steeringPoint, !isFinalApproach {
             yawDeg = GuidanceMath.yawAngleDeg(to: steeringPoint, cameraTransform: cameraTransform)
             followsPath = true
         } else {
