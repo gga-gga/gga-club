@@ -362,7 +362,7 @@ final class ViewController: UIViewController, ARSCNViewDelegate {
 
             guard !self.isGuidancePaused else { return }
             // 検証用：案内先を失った（埋まった・見失った）回数を数える
-            self.noteGuidanceTargetEvent(step.targetEvent)
+            self.noteGuidanceTargetEvent(step.targetEvent, occupiedLossNotes: step.occupiedLossNotes)
             self.announceTargetEvent(step.targetEvent)
             // 案内先が変わったことを伝えた直後は、その発話を優先する（次の周期から案内先を読み上げる）
             switch step.targetEvent {

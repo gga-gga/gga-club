@@ -14,6 +14,8 @@ import simd
 /// 1回の定期処理の結果（UI・音声・振動への反映は呼び出し側で行う）
 struct TrackingStepResult {
     var targetEvent: TargetEvent = .unchanged
+    /// 案内先が「埋まった」で外れたとき、そのスコアを下げた出来事（検証用の記録）
+    var occupiedLossNotes: [TargetScoreNote] = []
     var target: Track?
     /// 確定済みのトラック（3Dラベル・一覧表示用）
     var confirmedTracks: [Track] = []
@@ -41,6 +43,7 @@ extension ViewController {
             // より近い席が選ばれない）。案内開始時に、見回して集まった候補から最も近い席を選ぶ
             if !isGuidancePaused {
                 result.targetEvent = seatTracker.updateTarget(from: cameraPosition, now: now)
+                result.occupiedLossNotes = seatTracker.takeOccupiedLossNotes()
             }
             // 案内先が変わったら、席のすぐ近くの案内もやめる（新しい席までの距離で決め直す）
             if case .unchanged = result.targetEvent {} else { isInFinalApproach = false }

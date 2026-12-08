@@ -45,6 +45,8 @@ final class OGMMapView: UIView {
         let kind: Kind
         /// 誘導開始からの秒数
         let seconds: TimeInterval
+        /// 補足（案内先が埋まったときの、スコアを下げた出来事など）。JSON にだけ書く
+        var note = ""
     }
 
     struct SeatMarker {

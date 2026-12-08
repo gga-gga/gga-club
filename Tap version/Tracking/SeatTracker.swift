@@ -8,7 +8,8 @@
 //   - 確定：同じ位置で一定時間・一定回数観測されたトラックだけを読み上げ・案内の対象にする
 //   - 位置：直近の観測の各軸中央値（作成時の1回に固定しない）
 //   - 空席らしさ：空席として観測されたら +1、座面に人・物が重なって見えたら -3 のスコアを積む。
-//     画面に映っていないときはスコアを変えない（振り返っただけで忘れない）
+//     画面に映っていないときはスコアを変えない（振り返っただけで忘れない）。
+//     重なって見えても、座面の中心の深度で座面そのものが見えていれば -3 にしない（席の奥・横の人や物、椅子の判定の誤り）
 //   - 案内先：候補を一定時間集めてから最も近い空席を選び、埋まるか見失うまで固定する
 //
 //  すべての操作は呼び出し側で stateQueue に乗せること（推論スレッドと描画スレッドの両方から使う）。
@@ -32,6 +33,13 @@ enum SeatTrackingConfig {
     /// 端では椅子や人・荷物が切れて写り、枠も判定も当てにならないため
     /// （席が画面から外れたあと、画角に戻りかけたときに「埋まりました」となっていた）
     static let occupiedEvidenceEdgeMargin: CGFloat = 0.05
+    /// 座面の中心の画素で深度を測り、その点が座面からこの高さ以内なら「座面そのものが見えている」とみなして、
+    /// 「埋まっている」観測に数えない[m]。座面の上に物があるとみなす高さ（SeatLocalizationConfig.clearanceMinHeight）と同じ。
+    /// 案内中の席が、近づく途中で「埋まりました」となっていたため（席の奥に立つ人・隣の席の荷物の枠が中心に重なる、
+    /// 椅子の座面の判定が肘掛け・傾きで失敗する、など。どれも座面の中心は空いて見えている）
+    static let seatSurfaceVisibleTolerance: Float = 0.05
+    /// 案内先のスコアを下げた出来事を、記録用に直近この件数だけ残す
+    static let maxTargetScoreNotes = 6
     /// 位置の中央値を取る直近の観測数
     static let positionHistoryCount = 10
     /// 確定の条件：この回数以上、この秒数以上にわたって、この広がり以内で観測されること。
@@ -142,6 +150,20 @@ struct Track {
     }
 }
 
+/// 同じフレームで「埋まっている」と見た画面上の領域と、その理由（検証用の記録に使う）
+struct OccupiedRegion {
+    let rect: CGRect
+    /// 例：「人(83%)」「荷物 backpack(55%)」「椅子：座面が平らでない(高さ差0.07)」
+    let cause: String
+}
+
+/// 案内先の空席らしさを下げた出来事（検証用の記録）
+struct TargetScoreNote {
+    /// CACurrentMediaTime() の時刻
+    let time: TimeInterval
+    let text: String
+}
+
 /// 案内先を失った理由
 enum TargetLossReason {
     /// 座面に人が重なって見えた（スコアが0以下になった）
@@ -165,6 +187,23 @@ final class SeatTracker {
     private(set) var tracks: [UUID: Track] = [:]
     private(set) var targetID: UUID?
     private var selectionWindowStart: TimeInterval?
+    /// 今の案内先のスコアを下げた出来事（直近 maxTargetScoreNotes 件）。案内先を失ったら空にする
+    private var targetScoreNotes: [TargetScoreNote] = []
+    /// 直前に「埋まった」で失った案内先の記録。takeOccupiedLossNotes() で読み出すと空になる
+    private var occupiedLossNotes: [TargetScoreNote] = []
+
+    /// 直前に「埋まった」で失った案内先について、スコアを下げた出来事を読み出す（読んだら空にする）
+    func takeOccupiedLossNotes() -> [TargetScoreNote] {
+        defer { occupiedLossNotes = [] }
+        return occupiedLossNotes
+    }
+
+    private func noteTargetScore(_ text: String, now: TimeInterval) {
+        targetScoreNotes.append(TargetScoreNote(time: now, text: text))
+        if targetScoreNotes.count > SeatTrackingConfig.maxTargetScoreNotes {
+            targetScoreNotes.removeFirst(targetScoreNotes.count - SeatTrackingConfig.maxTargetScoreNotes)
+        }
+    }
 
     var target: Track? { targetID.flatMap { tracks[$0] } }
     var confirmedTracks: [Track] { tracks.values.filter { $0.isConfirmed } }
@@ -187,28 +226,41 @@ final class SeatTracker {
     /// - Parameters:
     ///   - seatObservations: 空席として検出され、座面の位置が推定できたもの。
     ///     isNear は近くで厳しい判定を通った観測か（遠い椅子は「仮の空席」）
-    ///   - occupiedRects: 同じフレームで「埋まっている」と見た領域（画面座標）。
+    ///   - occupiedRegions: 同じフレームで「埋まっている」と見た領域（画面座標）とその理由。
     ///     person・荷物などの BBox、荷物が載った椅子・座面に物があると判定した椅子の BBox
     func integrate(seatObservations: [(position: simd_float3, isNear: Bool)],
-                   occupiedRects: [CGRect],
+                   occupiedRegions: [OccupiedRegion],
                    label: String,
                    frame: ARFrame,
                    interfaceOrientation: UIInterfaceOrientation,
                    viewportSize: CGSize,
                    now: TimeInterval) {
         // 1) 埋まっている観測：画面に映っているトラックの座面中心が、埋まっている領域に入っていたら -3。
-        //    ただし、席の手前にいる人や物に隠れているだけなら数えない（画面上で重なっても、席の上にいるとは限らない）。
+        //    画面上で重なっても、席の上にいるとは限らないので、座面の中心の深度で確かめる：
+        //     - 席の手前にいる人や物に隠れているだけなら数えない
+        //     - 座面そのものが見えていれば数えない（席の奥・横の人や物の枠が重なっただけ。椅子の判定の誤り）
         //    座面の中心が画面の端の近くに映っているときも数えない（端では枠も判定も当てにならない）
-        if !occupiedRects.isEmpty {
+        if !occupiedRegions.isEmpty {
             for (id, track) in tracks {
                 guard let screenPoint = Self.screenPointIfVisible(track.worldPosition,
                                                                   frame: frame,
                                                                   interfaceOrientation: interfaceOrientation,
                                                                   viewportSize: viewportSize) else { continue }
-                guard occupiedRects.contains(where: { $0.contains(screenPoint) }) else { continue }
+                let causes = occupiedRegions.filter { $0.rect.contains(screenPoint) }.map { $0.cause }
+                guard !causes.isEmpty else { continue }
                 if Self.isNearScreenEdge(screenPoint, viewportSize: viewportSize) { continue }
-                if Self.isHiddenBehindSomething(track.worldPosition, frame: frame) { continue }
+                let centerView = Self.viewOfSeatCenter(track.worldPosition, frame: frame)
+                switch centerView {
+                case .hiddenBehindSomething, .surfaceVisible:
+                    continue
+                case .somethingOnSeat, .unknown:
+                    break
+                }
+                let before = track.emptinessScore
                 tracks[id]?.applyEvidence(SeatTrackingConfig.occupiedEvidence, now: now)
+                if id == targetID, let after = tracks[id]?.emptinessScore {
+                    noteTargetScore("\(causes.joined(separator: "+")) \(centerView.noteText) \(before)→\(after)", now: now)
+                }
             }
         }
 
@@ -241,12 +293,16 @@ final class SeatTracker {
         }
 
         // 3) 位置が近づいて重複したトラック（同じ席が2つに分かれたもの）を1つにまとめる
-        mergeDuplicateTracks()
+        mergeDuplicateTracks(now: now)
     }
 
     /// 水平距離が duplicateMergeRadius 以内の2つのトラックを1つにまとめる。
-    /// 残すのは、案内先 → 確定済み → 先に見つけた方、の順。空席らしさは低い方に合わせる（安全側）
-    private func mergeDuplicateTracks() {
+    /// 残すのは、案内先 → 確定済み → 先に見つけた方、の順。空席らしさは低い方に合わせる（安全側）。
+    /// ただし案内先にまとめるときは、案内先のスコアをそのまま使う：近づく途中で座面の位置の推定が動くと、
+    /// 隣の席（人が座っていて低いスコア）や、隣の席と混ざってできた重複のトラックがまとめられ、
+    /// 案内先のスコアが一度に下がって「埋まりました」となっていたため。
+    /// 案内先そのものが埋まったかは、案内先に対する「埋まっている」観測で判断する
+    private func mergeDuplicateTracks(now: TimeInterval) {
         func priority(_ track: Track) -> (Int, Int, TimeInterval) {
             (track.id == targetID ? 0 : 1, track.isConfirmed ? 0 : 1, track.firstObservedAt)
         }
@@ -261,7 +317,14 @@ final class SeatTracker {
                     let keepID = ordered[i].id
                     let removed = ordered[j]
                     guard var kept = tracks[keepID] else { continue }
-                    kept.emptinessScore = min(kept.emptinessScore, removed.emptinessScore)
+                    if keepID == targetID {
+                        // 以前のまとめ方ならスコアが下がっていたときだけ記録する
+                        if removed.emptinessScore < kept.emptinessScore {
+                            noteTargetScore("重複をまとめた(相手のスコア\(removed.emptinessScore)は使わない) \(kept.emptinessScore)", now: now)
+                        }
+                    } else {
+                        kept.emptinessScore = min(kept.emptinessScore, removed.emptinessScore)
+                    }
                     kept.isVerifiedNear = kept.isVerifiedNear || removed.isVerifiedNear
                     kept.isConfirmed = kept.isConfirmed || removed.isConfirmed
                     kept.observationCount += removed.observationCount
@@ -276,9 +339,6 @@ final class SeatTracker {
         }
     }
 
-    /// 座席の位置より手前に別の物（人・荷物など）があって、座面が隠れて見えているか。
-    /// 座面の中心を深度マップに投影し、そこで測った深度が座面までの深度より occlusionMarginMeters 以上手前なら true。
-    /// 深度が取れないときは false（隠れているとは言えないので、これまでどおり「埋まっている」として数える。安全側）
     /// 画面上の点が、画面の端から occupiedEvidenceEdgeMargin 以内にあるか
     private static func isNearScreenEdge(_ point: CGPoint, viewportSize: CGSize) -> Bool {
         let marginX = viewportSize.width * SeatTrackingConfig.occupiedEvidenceEdgeMargin
@@ -287,29 +347,55 @@ final class SeatTracker {
             || point.y < marginY || point.y > viewportSize.height - marginY
     }
 
-    private static func isHiddenBehindSomething(_ point: simd_float3, frame: ARFrame) -> Bool {
-        guard let depthData = frame.sceneDepth ?? frame.smoothedSceneDepth else { return false }
+    /// 座面の中心の画素で深度を測って分かったこと
+    private enum SeatCenterView {
+        /// 座面より occlusionMarginMeters 以上手前に別の物（人・荷物など）があり、座面が隠れている
+        case hiddenBehindSomething
+        /// 座面そのもの（座面から seatSurfaceVisibleTolerance 以内の高さ）が見えている
+        case surfaceVisible(heightAboveSeat: Float)
+        /// 座面の上に何かがある（見えた点が座面より高い）
+        case somethingOnSeat(heightAboveSeat: Float)
+        /// 深度が取れない・中心が画像の外
+        case unknown
+
+        /// 記録用の短い説明
+        var noteText: String {
+            switch self {
+            case .hiddenBehindSomething: return "中心:手前に物"
+            case .surfaceVisible(let height): return String(format: "中心:座面%+.2fm", height)
+            case .somethingOnSeat(let height): return String(format: "中心:座面%+.2fm", height)
+            case .unknown: return "中心:深度なし"
+            }
+        }
+    }
+
+    /// 座面の中心を深度マップに投影し、周り 5×5 の中央値の深度から、そこに何が見えているかを調べる。
+    /// 測った深度が座面までの深度より occlusionMarginMeters 以上手前なら「手前に物」。
+    /// そうでなければ、測った点の高さを座面の高さと比べて「座面が見えている」か「座面の上に何かある」か。
+    /// 深度が取れないときは unknown（呼び出し側は、これまでどおり「埋まっている」として数える。安全側）
+    private static func viewOfSeatCenter(_ point: simd_float3, frame: ARFrame) -> SeatCenterView {
+        guard let depthData = frame.sceneDepth ?? frame.smoothedSceneDepth else { return .unknown }
         let cameraPoint = simd_inverse(frame.camera.transform) * simd_float4(point.x, point.y, point.z, 1)
         let expectedDepth = -cameraPoint.z
-        guard expectedDepth > 0.1 else { return false }
+        guard expectedDepth > 0.1 else { return .unknown }
 
         let depthMap = depthData.depthMap
         let width = CVPixelBufferGetWidth(depthMap)
         let height = CVPixelBufferGetHeight(depthMap)
         let imageW = Float(CVPixelBufferGetWidth(frame.capturedImage))
         let imageH = Float(CVPixelBufferGetHeight(frame.capturedImage))
-        guard imageW > 0, imageH > 0 else { return false }
+        guard imageW > 0, imageH > 0 else { return .unknown }
         // 座面の点群を作るときの逆投影（DepthPointCloudExtractor と同じ）の逆向き
         let intr = frame.camera.intrinsics
         let sx = Float(width) / imageW
         let sy = Float(height) / imageH
         let u = Int((cameraPoint.x / expectedDepth * intr.columns.0.x * sx + intr.columns.2.x * sx).rounded())
         let v = Int((-cameraPoint.y / expectedDepth * intr.columns.1.y * sy + intr.columns.2.y * sy).rounded())
-        guard u >= 0, u < width, v >= 0, v < height else { return false }
+        guard u >= 0, u < width, v >= 0, v < height else { return .unknown }
 
         CVPixelBufferLockBaseAddress(depthMap, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(depthMap, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddress(depthMap) else { return false }
+        guard let base = CVPixelBufferGetBaseAddress(depthMap) else { return .unknown }
         let rowStride = CVPixelBufferGetBytesPerRow(depthMap) / MemoryLayout<Float32>.size
         let buffer = base.assumingMemoryBound(to: Float32.self)
 
@@ -323,9 +409,20 @@ final class SeatTracker {
                 if d.isFinite, d > 0 { samples.append(d) }
             }
         }
-        guard !samples.isEmpty else { return false }
+        guard !samples.isEmpty else { return .unknown }
         let measured = samples.sorted()[samples.count / 2]
-        return measured < expectedDepth - SeatTrackingConfig.occlusionMarginMeters
+        if measured < expectedDepth - SeatTrackingConfig.occlusionMarginMeters {
+            return .hiddenBehindSomething
+        }
+        // 座面の中心へ向かう同じ視線の上で、測った深度の位置にある点（深度マップは視線方向ではなくカメラの奥行き）
+        let scale = measured / expectedDepth
+        let seenCamera = simd_float4(cameraPoint.x * scale, cameraPoint.y * scale, cameraPoint.z * scale, 1)
+        let seenWorld = frame.camera.transform * seenCamera
+        let heightAboveSeat = seenWorld.y - point.y
+        if heightAboveSeat <= SeatTrackingConfig.seatSurfaceVisibleTolerance {
+            return .surfaceVisible(heightAboveSeat: heightAboveSeat)
+        }
+        return .somethingOnSeat(heightAboveSeat: heightAboveSeat)
     }
 
     /// 長く観測されていないトラックを忘れる
@@ -347,6 +444,8 @@ final class SeatTracker {
 
         // 案内先を失った：忘れた（prune で消えた）か、埋まった（スコアが0以下）か
         let reason: TargetLossReason = tracks[id] == nil ? .lostSight : .occupied
+        occupiedLossNotes = reason == .occupied ? targetScoreNotes : []
+        targetScoreNotes = []
         targetID = nil
         return selectReplacement(lossReason: reason, cameraPosition: cameraPosition, now: now)
     }

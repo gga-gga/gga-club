@@ -103,14 +103,16 @@ extension ViewController {
         }
         // 「埋まっている」観測：人・荷物などの BBox、荷物が載った椅子、座面に物があると判定した椅子。
         // 追跡中の座席の中心がこのどれかに入って見えたら、その席は埋まっている方向にスコアを下げる（安全側）
-        let obstructedChairRects = emptyChairs.filter { chair in
-            if case .failed(let failure)? = chair.localization { return failure.indicatesObstruction }
-            return false
-        }.map { $0.screenRect }
-        let occupiedRects = result.persons.map { $0.screenRect }
-            + result.obstacles.map { $0.screenRect }
-            + result.blockedChairs.map { $0.screenRect }
-            + obstructedChairRects
+        // 理由は検証用の記録（案内先が「埋まった」とき、何が重なったか）に使う
+        func percent(_ detection: Detection) -> String { "\(Int(detection.confidence * 100))%" }
+        let obstructedChairRegions = emptyChairs.compactMap { chair -> OccupiedRegion? in
+            guard case .failed(let failure)? = chair.localization, failure.indicatesObstruction else { return nil }
+            return OccupiedRegion(rect: chair.screenRect, cause: "椅子:\(failure.debugText)")
+        }
+        let occupiedRegions: [OccupiedRegion] = result.persons.map { OccupiedRegion(rect: $0.screenRect, cause: "人(\(percent($0)))") }
+            + result.obstacles.map { OccupiedRegion(rect: $0.screenRect, cause: "荷物 \($0.label)(\(percent($0)))") }
+            + result.blockedChairs.map { OccupiedRegion(rect: $0.screenRect, cause: "荷物が載った椅子") }
+            + obstructedChairRegions
         stateQueue.sync {
             self.lastPersonCount = result.personCount
             if self.isSituationCheckInProgress {
@@ -120,7 +122,7 @@ extension ViewController {
             // （人が重なったかの判定も、ずれた位置で座席を画面に投影することになるため）
             guard isTrackingNormal else { return }
             self.seatTracker.integrate(seatObservations: seatObservations,
-                                       occupiedRects: occupiedRects,
+                                       occupiedRegions: occupiedRegions,
                                        label: "chair",
                                        frame: frame,
                                        interfaceOrientation: orientationForDisplay,

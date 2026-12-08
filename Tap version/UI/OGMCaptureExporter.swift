@@ -88,6 +88,8 @@ struct OGMGuidanceMetrics {
     /// 案内先が埋まった／見失った回数
     var lostOccupied = 0
     var lostSight = 0
+    /// 案内先が埋まったときの、スコアを下げた出来事（1回の「埋まった」につき1つ。例：「12.3秒 人(83%) 中心:座面+0.21m 5→2 / …」）
+    var occupiedLossNotes: [String] = []
     /// 実際に歩いた距離[m]（誘導の終わりに GuidanceWalkMeter から入れる）
     var walkedMeters: Float = 0
 
@@ -272,7 +274,8 @@ enum OGMCaptureExporter {
             String(metrics.stopCount),
             meters(metrics.arrivalDistance),
             metrics.arrivalYawDeg.map { String(format: "%+.0f", $0) } ?? "",
-            guidanceMode
+            guidanceMode,
+            metrics.occupiedLossNotes.joined(separator: " || ")
         ]
         let line = cells.map { $0.replacingOccurrences(of: ",", with: " ") }.joined(separator: ",") + "\n"
         DispatchQueue.global(qos: .utility).async {
@@ -298,7 +301,7 @@ enum OGMCaptureExporter {
         let url = try captureFolder().appendingPathComponent("results.csv")
         let header = "\u{FEFF}開始時刻,結果,秒,到着判定までの秒,聞き直し,案内先の切り替え,うち埋まった,うち見失った,"
             + "歩いた距離(m),開始時の経路(m),歩いた距離÷経路,空席(確定),人,案内先までの距離(m),経路の状態,画像,"
-            + "止まっての回数,到着時の距離(m),到着時の向きのずれ(度・右が+),案内の種類\n"
+            + "止まっての回数,到着時の距離(m),到着時の向きのずれ(度・右が+),案内の種類,埋まった理由\n"
         // 小さいファイルなので、読み込んで1行足して書き戻す
         var data = (try? Data(contentsOf: url)) ?? Data(header.utf8)
         data.append(Data(line.utf8))
@@ -507,6 +510,7 @@ enum OGMCaptureExporter {
             entry["stopCount"] = metrics.stopCount
             if let distance = metrics.arrivalDistance { entry["arrivalDistance"] = Double(distance) }
             if let yaw = metrics.arrivalYawDeg { entry["arrivalYawDeg"] = Double(yaw) }
+            entry["occupiedLossNotes"] = metrics.occupiedLossNotes
             if let ratio = detourRatio(walked: metrics.walkedMeters, path: info.pathLength) {
                 entry["walkedOverPath"] = Double(ratio)
             }
@@ -544,8 +548,10 @@ enum OGMCaptureExporter {
             case .stop: kind = "stop"
             case .targetChange: kind = "target_change"
             }
-            return ["x": Double(event.positionXZ.x), "z": Double(event.positionXZ.y),
-                    "t": event.seconds, "kind": kind]
+            var entry: [String: Any] = ["x": Double(event.positionXZ.x), "z": Double(event.positionXZ.y),
+                                        "t": event.seconds, "kind": kind]
+            if !event.note.isEmpty { entry["note"] = event.note }
+            return entry
         }
         root["rawPoints"] = snapshot.rawPoints.map { point -> [String: Any] in
             var entry = xyz(point.worldPosition)
@@ -611,7 +617,7 @@ extension ViewController {
     }
 
     /// 誘導中の出来事を、今いる場所と一緒に記録する（画像の印にする）。誘導中でなければ何もしない
-    func noteGuidanceEvent(_ kind: OGMMapView.EventMarker.Kind) {
+    func noteGuidanceEvent(_ kind: OGMMapView.EventMarker.Kind, note: String = "") {
         guard let startedAt = guidanceStartedAt else { return }
         switch kind {
         case .repeatRequest: guidanceMetrics.repeatCount += 1
@@ -621,12 +627,14 @@ extension ViewController {
         guard let transform = sceneView.session.currentFrame?.camera.transform else { return }
         guidanceEvents.append(OGMMapView.EventMarker(positionXZ: simd_float2(transform.columns.3.x, transform.columns.3.z),
                                                      kind: kind,
-                                                     seconds: CACurrentMediaTime() - startedAt))
+                                                     seconds: CACurrentMediaTime() - startedAt,
+                                                     note: note))
     }
 
-    /// 案内先を失った（埋まった・見失った）回数を数える
-    func noteGuidanceTargetEvent(_ event: TargetEvent) {
-        guard guidanceStartedAt != nil else { return }
+    /// 案内先を失った（埋まった・見失った）回数を数える。
+    /// 埋まったときは、案内先のスコアを下げた出来事（何の枠が重なり、座面の中心に何が見えたか）も残す
+    func noteGuidanceTargetEvent(_ event: TargetEvent, occupiedLossNotes: [TargetScoreNote]) {
+        guard let startedAt = guidanceStartedAt else { return }
         let reason: TargetLossReason
         switch event {
         case .switched(let lossReason, _), .lost(let lossReason):
@@ -634,11 +642,20 @@ extension ViewController {
         case .unchanged, .selected:
             return
         }
+        var note = ""
         switch reason {
-        case .occupied: guidanceMetrics.lostOccupied += 1
-        case .lostSight: guidanceMetrics.lostSight += 1
+        case .occupied:
+            guidanceMetrics.lostOccupied += 1
+            note = occupiedLossNotes.isEmpty
+                ? "記録なし"
+                : occupiedLossNotes.map { String(format: "%.1f秒 ", $0.time - startedAt) + $0.text }
+                    .joined(separator: " / ")
+            guidanceMetrics.occupiedLossNotes.append(note)
+            print("案内先が埋まった:", note)
+        case .lostSight:
+            guidanceMetrics.lostSight += 1
         }
-        noteGuidanceEvent(.targetChange)
+        noteGuidanceEvent(.targetChange, note: note)
     }
 
     /// 誘導が終わったときに呼ぶ（誘導中でなければ何もしない）。結果と指標を書き足して保存する
