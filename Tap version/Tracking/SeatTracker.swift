@@ -28,6 +28,10 @@ enum SeatTrackingConfig {
     /// 席の手前にいる人や物に隠れているだけとみなして「埋まっている」とは数えない[m]
     /// （障害物をよけて進むとき、手前の人に席が隠れて「埋まりました」となっていたため）
     static let occlusionMarginMeters: Float = 0.4
+    /// 座面の中心が画面の端からこの割合以内に映っているときは、「埋まっている」観測に数えない。
+    /// 端では椅子や人・荷物が切れて写り、枠も判定も当てにならないため
+    /// （席が画面から外れたあと、画角に戻りかけたときに「埋まりました」となっていた）
+    static let occupiedEvidenceEdgeMargin: CGFloat = 0.05
     /// 位置の中央値を取る直近の観測数
     static let positionHistoryCount = 10
     /// 確定の条件：この回数以上、この秒数以上にわたって、この広がり以内で観測されること。
@@ -193,7 +197,8 @@ final class SeatTracker {
                    viewportSize: CGSize,
                    now: TimeInterval) {
         // 1) 埋まっている観測：画面に映っているトラックの座面中心が、埋まっている領域に入っていたら -3。
-        //    ただし、席の手前にいる人や物に隠れているだけなら数えない（画面上で重なっても、席の上にいるとは限らない）
+        //    ただし、席の手前にいる人や物に隠れているだけなら数えない（画面上で重なっても、席の上にいるとは限らない）。
+        //    座面の中心が画面の端の近くに映っているときも数えない（端では枠も判定も当てにならない）
         if !occupiedRects.isEmpty {
             for (id, track) in tracks {
                 guard let screenPoint = Self.screenPointIfVisible(track.worldPosition,
@@ -201,6 +206,7 @@ final class SeatTracker {
                                                                   interfaceOrientation: interfaceOrientation,
                                                                   viewportSize: viewportSize) else { continue }
                 guard occupiedRects.contains(where: { $0.contains(screenPoint) }) else { continue }
+                if Self.isNearScreenEdge(screenPoint, viewportSize: viewportSize) { continue }
                 if Self.isHiddenBehindSomething(track.worldPosition, frame: frame) { continue }
                 tracks[id]?.applyEvidence(SeatTrackingConfig.occupiedEvidence, now: now)
             }
@@ -273,6 +279,14 @@ final class SeatTracker {
     /// 座席の位置より手前に別の物（人・荷物など）があって、座面が隠れて見えているか。
     /// 座面の中心を深度マップに投影し、そこで測った深度が座面までの深度より occlusionMarginMeters 以上手前なら true。
     /// 深度が取れないときは false（隠れているとは言えないので、これまでどおり「埋まっている」として数える。安全側）
+    /// 画面上の点が、画面の端から occupiedEvidenceEdgeMargin 以内にあるか
+    private static func isNearScreenEdge(_ point: CGPoint, viewportSize: CGSize) -> Bool {
+        let marginX = viewportSize.width * SeatTrackingConfig.occupiedEvidenceEdgeMargin
+        let marginY = viewportSize.height * SeatTrackingConfig.occupiedEvidenceEdgeMargin
+        return point.x < marginX || point.x > viewportSize.width - marginX
+            || point.y < marginY || point.y > viewportSize.height - marginY
+    }
+
     private static func isHiddenBehindSomething(_ point: simd_float3, frame: ARFrame) -> Bool {
         guard let depthData = frame.sceneDepth ?? frame.smoothedSceneDepth else { return false }
         let cameraPoint = simd_inverse(frame.camera.transform) * simd_float4(point.x, point.y, point.z, 1)
