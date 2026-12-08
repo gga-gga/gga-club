@@ -11,6 +11,8 @@
 //   - 赤い線：A* の経路、水色の点：次に向かう点、緑の点：経路の終点
 //   - 丸：座席（オレンジ＝案内先、白＝その他の空席、灰＝埋まっている席）
 //   - 青い三角：自分の位置と向き
+//   - 検証用の画像（OGMCaptureExporter）だけ：誘導開始時の経路（赤い線）と、実際に歩いた軌跡（青い線）、
+//     スタート地点（白丸）。framing で、これらが全部入る向き・位置に地図を合わせる
 //
 //  表示は「投影の基底ベクトル（前方・右）」を差し替えるだけで2モードを表現する：
 //   - 進行方向が上（既定）：基底＝カメラの前方/右。地図が回る
@@ -42,6 +44,18 @@ final class OGMMapView: UIView {
         var path: [simd_float3] = []
         var steeringPoint: simd_float3?
         var seats: [SeatMarker] = []
+        /// 検証用：誘導開始時に計算した A* の経路（画像だけに描く）
+        var startPath: [simd_float3] = []
+        /// 検証用：誘導中に実際に歩いた軌跡（水平面 x,z。画像だけに描く）
+        var trail: [simd_float2] = []
+    }
+
+    /// 地図の向きと位置を固定する（検証用の画像で使う）。設定すると、自分の位置・向きではなく、
+    /// centerXZ を画面の screenCenter に、forwardXZ を画面の上に合わせて描く
+    struct Framing {
+        let centerXZ: simd_float2
+        let forwardXZ: simd_float2
+        let screenCenter: CGPoint
     }
 
     /// 1メートルが何ポイントに相当するか（大きいほどズームイン）
@@ -55,10 +69,18 @@ final class OGMMapView: UIView {
     /// 生の点群（walkable/non-walkable）を描くか
     var showsRawPoints = true
 
+    /// 地図の向きと位置の固定（nil なら自分の位置・向きが基準）
+    var framing: Framing?
+    /// 1m の物差しを、この高さ（画面の上から[pt]）の左端に描く。nil なら従来どおり画面の左、下寄り
+    var scaleBarTop: CGFloat?
+    /// 物差しの横に書き添える文（scaleBarTop を使うとき）
+    var scaleBarNote = ""
+
     private static let occupiedColor = UIColor.black
     private static let freeColor = UIColor.white
     private static let unknownColor = UIColor.systemGray
     private static let pathColor = UIColor(red: 1.0, green: 0.0, blue: 0.1, alpha: 1.0)
+    private static let trailColor = UIColor.systemBlue
 
     private var snapshot = Snapshot()
 
@@ -98,7 +120,13 @@ final class OGMMapView: UIView {
 
     /// 画面の「上」に対応させるワールド方向。進行方向が上ならカメラ前方、北が上なら -Z。
     private func basisForward(for pose: CameraPose) -> simd_float2 {
-        rotatesWithCamera ? pose.forwardXZ : simd_float2(0, -1)
+        if let framing { return framing.forwardXZ }
+        return rotatesWithCamera ? pose.forwardXZ : simd_float2(0, -1)
+    }
+
+    /// 画面の anchor に対応させるワールド位置（ふだんは自分の位置）
+    private func originXZ(for pose: CameraPose) -> simd_float2 {
+        framing?.centerXZ ?? pose.positionXZ
     }
 
     /// 画面の「右」に対応させるワールド方向。forward=(fx,fz) の水平右は cross(forward, up) = (-fz, fx)
@@ -109,7 +137,7 @@ final class OGMMapView: UIView {
 
     /// ワールド座標(X,Z) → 画面座標。基底へ射影してから画面へ写す
     private func worldToScreen(_ worldXZ: simd_float2, anchor: CGPoint, pose: CameraPose) -> CGPoint {
-        let relative = worldXZ - pose.positionXZ
+        let relative = worldXZ - originXZ(for: pose)
         let forwardComponent = simd_dot(relative, basisForward(for: pose))
         let rightComponent = simd_dot(relative, basisRight(for: pose))
         return CGPoint(x: anchor.x + CGFloat(rightComponent) * pointsPerMeter,
@@ -120,7 +148,7 @@ final class OGMMapView: UIView {
     private func screenToWorld(_ point: CGPoint, anchor: CGPoint, pose: CameraPose) -> simd_float2 {
         let rightComponent = Float((point.x - anchor.x) / pointsPerMeter)
         let forwardComponent = Float((anchor.y - point.y) / pointsPerMeter)
-        return pose.positionXZ
+        return originXZ(for: pose)
             + basisForward(for: pose) * forwardComponent
             + basisRight(for: pose) * rightComponent
     }
@@ -130,7 +158,8 @@ final class OGMMapView: UIView {
     override func draw(_ rect: CGRect) {
         guard let ctx = UIGraphicsGetCurrentContext(), let pose = snapshot.cameraPose else { return }
 
-        let anchor = CGPoint(x: rect.width * anchorFraction.x, y: rect.height * anchorFraction.y)
+        let anchor = framing?.screenCenter
+            ?? CGPoint(x: rect.width * anchorFraction.x, y: rect.height * anchorFraction.y)
         let visibleRect = rect.insetBy(dx: -32, dy: -32)
         let cellSize = snapshot.cellSize
 
@@ -171,8 +200,9 @@ final class OGMMapView: UIView {
             drawRawPoints(in: ctx, anchor: anchor, visibleRect: visibleRect, pose: pose)
         }
         drawPath(in: ctx, anchor: anchor, pose: pose)
+        drawStartPathAndTrail(in: ctx, anchor: anchor, pose: pose)
         drawSeats(in: ctx, anchor: anchor, pose: pose)
-        drawSelfMarker(in: ctx, at: anchor, pose: pose)
+        drawSelfMarker(in: ctx, at: worldToScreen(pose.positionXZ, anchor: anchor, pose: pose), pose: pose)
         drawScaleBar(in: ctx, rect: rect)
     }
 
@@ -211,6 +241,34 @@ final class OGMMapView: UIView {
         }
         if let steering = snapshot.steeringPoint {
             fillCircle(ctx, at: screenPoint(steering, anchor: anchor, pose: pose), radius: 6, color: .cyan)
+        }
+    }
+
+    /// 検証用：誘導開始時の経路（赤い破線）と、実際に歩いた軌跡（青い線）、スタート地点（白丸）
+    private func drawStartPathAndTrail(in ctx: CGContext, anchor: CGPoint, pose: CameraPose) {
+        func stroke(_ points: [CGPoint], color: UIColor, width: CGFloat, dashed: Bool) {
+            guard points.count >= 2 else { return }
+            ctx.saveGState()
+            ctx.setStrokeColor(color.cgColor)
+            ctx.setLineWidth(width)
+            ctx.setLineCap(.round)
+            ctx.setLineJoin(.round)
+            if dashed { ctx.setLineDash(phase: 0, lengths: [10, 6]) }
+            ctx.move(to: points[0])
+            for point in points.dropFirst() { ctx.addLine(to: point) }
+            ctx.strokePath()
+            ctx.restoreGState()
+        }
+        let startPath = snapshot.startPath.map { screenPoint($0, anchor: anchor, pose: pose) }
+        let trail = snapshot.trail.map { worldToScreen($0, anchor: anchor, pose: pose) }
+        stroke(startPath, color: Self.pathColor, width: 4, dashed: true)
+        stroke(trail, color: Self.trailColor, width: 4, dashed: false)
+        if let start = trail.first ?? startPath.first {
+            fillCircle(ctx, at: start, radius: 7, color: .white)
+            let label = "スタート" as NSString
+            label.draw(at: CGPoint(x: start.x + 10, y: start.y - 8),
+                       withAttributes: [.font: UIFont.boldSystemFont(ofSize: 12), .foregroundColor: Self.trailColor,
+                                        .backgroundColor: UIColor.white.withAlphaComponent(0.8)])
         }
     }
 
@@ -263,6 +321,10 @@ final class OGMMapView: UIView {
     }
 
     private func drawScaleBar(in ctx: CGContext, rect: CGRect) {
+        if let scaleBarTop {
+            drawRuler(in: ctx, top: scaleBarTop)
+            return
+        }
         let barLength = 1.0 * pointsPerMeter
         // 画面下のテキスト表示に隠れないよう、少し上に描く
         let origin = CGPoint(x: 16, y: rect.height * 0.62)
@@ -276,6 +338,39 @@ final class OGMMapView: UIView {
         let label = (rotatesWithCamera ? "1m  [進行方向が上] 長押しで切替" : "1m  [北が上] 長押しで切替") as NSString
         label.draw(at: CGPoint(x: origin.x, y: origin.y - 16),
                    withAttributes: [.font: UIFont.boldSystemFont(ofSize: 11), .foregroundColor: UIColor.systemBlue])
+    }
+
+    /// 検証用の画像の物差し：画面の上の端に、目盛り付きの 1m を白い下地の上に描く（下の行に scaleBarNote）
+    private func drawRuler(in ctx: CGContext, top: CGFloat) {
+        let barLength = 1.0 * pointsPerMeter
+        let left: CGFloat = 14
+        let barY = top + 22
+        let labelAttributes: [NSAttributedString.Key: Any] = [.font: UIFont.boldSystemFont(ofSize: 12),
+                                                              .foregroundColor: UIColor.black]
+        let noteAttributes: [NSAttributedString.Key: Any] = [.font: UIFont.systemFont(ofSize: 10),
+                                                             .foregroundColor: UIColor.black]
+        let note = scaleBarNote as NSString
+        let noteWidth = scaleBarNote.isEmpty ? 0 : note.size(withAttributes: noteAttributes).width
+        let background = CGRect(x: left - 8, y: top + 4,
+                                width: max(barLength + 30, noteWidth) + 16,
+                                height: scaleBarNote.isEmpty ? 28 : 42)
+        ctx.setFillColor(UIColor.white.withAlphaComponent(0.85).cgColor)
+        ctx.fill(background)
+
+        ctx.setStrokeColor(UIColor.black.cgColor)
+        ctx.setLineWidth(2)
+        ctx.move(to: CGPoint(x: left, y: barY))
+        ctx.addLine(to: CGPoint(x: left + barLength, y: barY))
+        // 両端と 0.5m に目盛り
+        for (x, height) in [(left, CGFloat(8)), (left + barLength / 2, CGFloat(5)), (left + barLength, CGFloat(8))] {
+            ctx.move(to: CGPoint(x: x, y: barY))
+            ctx.addLine(to: CGPoint(x: x, y: barY - height))
+        }
+        ctx.strokePath()
+        ("1m" as NSString).draw(at: CGPoint(x: left + barLength + 6, y: barY - 9), withAttributes: labelAttributes)
+        if !scaleBarNote.isEmpty {
+            note.draw(at: CGPoint(x: left, y: barY + 5), withAttributes: noteAttributes)
+        }
     }
 
     private struct GridRange {

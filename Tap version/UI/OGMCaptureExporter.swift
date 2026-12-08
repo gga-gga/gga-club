@@ -2,17 +2,24 @@
 //  OGMCaptureExporter.swift
 //  SUWARERU
 //
-//  検証用：誘導を始めた瞬間の OGM（占有格子地図）と、誘導の結果・指標を iPhone に保存する。
-//  空席や空間をシステムがどう認識していたか、空席までどのくらいかかったかを、あとで確かめるためのもの。
+//  検証用：到着したときの OGM（占有格子地図）と、誘導の結果・指標を iPhone に保存する。
+//  空席や空間をシステムがどう認識していたか、どう歩いて空席までどのくらいかかったかを、あとで確かめるためのもの。
+//
+//  画像に描くもの：到着したときの地図（セル・座席・自分の位置と向き）に、
+//   - 誘導開始時に計算した経路（赤い破線）と、実際に歩いた軌跡（青い線）、スタート地点（白丸）を重ねる
+//   - 点群（緑・赤の点）と、到着したときの経路は描かない
+//   - 上の端に 1m の物差し。地図の上＝スタートから案内先の方向。全体が入るように縮尺を自動で合わせる
+//  到着しないまま誘導が終わったときは、誘導開始時の地図に軌跡を重ねる
 //
 //  流れ（1回の誘導につき1組）：
-//   1. 誘導を始めた瞬間の地図を作り、まず書類フォルダに仮保存する（途中でアプリが落ちても残るように）
-//   2. 誘導が終わったら、結果と指標を書き足して保存し直し、写真アプリにも保存する
+//   1. 誘導を始めた瞬間の地図と経路を取っておき、書類フォルダに仮保存する（途中でアプリが落ちても残るように）
+//   2. 到着と判定した瞬間の地図と、そこまでの軌跡を取り、仮保存し直す
+//   3. 誘導が終わったら、結果と指標を書き足して保存し直し、写真アプリにも保存する
 //      - 完了：誘導開始 → 到着後の背面タップ3回（終了）までの時間＝完了時間
 //      - 中断：誘導中に背面タップ3回を2度（中断）
 //      - 確認に戻った：空席が見つからず、状況確認に戻った
 //      - 未完了：上のどれでもなく誘導が終わった（画面を閉じた、次の誘導を始めた など）
-//   3. 結果の一覧（results.csv）に1行足す
+//   4. 結果の一覧（results.csv）に1行足す
 //
 //  指標（OGMGuidanceMetrics）：
 //   - 到着判定までの時間：誘導開始 → システムが到着と判定した（「到着しました」）まで。完了時間との差は、
@@ -23,8 +30,9 @@
 //     開始時の経路は、見えている範囲の端までで止まることがある（遠い席では実際の道のりより短く出る）
 //
 //  保存するもの：
-//   - 画像（PNG）：誘導画面の「OGM」表示と同じ2D地図に、時刻・結果・指標・開始時の状態を書き足したもの
-//   - データ（JSON）：セルごとのスコア、座席の位置と種類、経路、点群、自分の位置と向き、床の高さ、結果、指標
+//   - 画像（PNG）：上に書いた地図に、時刻・結果・指標・開始時の状態を書き足したもの
+//   - データ（JSON）：セルごとのスコア、座席の位置と種類、開始時の経路、歩いた軌跡、点群、自分の位置と向き、
+//     床の高さ、結果、指標（mapMoment：地図が到着時のものか、開始時のものか）
 //   - 一覧（CSV）：誘導ごとに、開始時刻・結果・秒数・指標・開始時の状態
 //   保存先：写真アプリ（画像のみ、結果を書き足したもの）と、アプリの書類フォルダの OGMCaptures
 //
@@ -77,11 +85,14 @@ struct GuidanceWalkMeter {
 
     private(set) var isRunning = false
     private(set) var meters: Float = 0
+    /// 歩いた軌跡（水平面 x,z）。積み上げた点だけを残す（立ち止まっているときの揺れは入らない）
+    private(set) var trail: [simd_float2] = []
     private var lastPosition: simd_float2?
 
     mutating func start() {
         isRunning = true
         meters = 0
+        trail = []
         lastPosition = nil
     }
 
@@ -97,6 +108,7 @@ struct GuidanceWalkMeter {
         let xz = simd_float2(position.x, position.z)
         guard let last = lastPosition else {
             lastPosition = xz
+            trail.append(xz)
             return
         }
         let step = simd_length(xz - last)
@@ -105,6 +117,7 @@ struct GuidanceWalkMeter {
             meters += step
         }
         lastPosition = xz
+        trail.append(xz)
     }
 }
 
@@ -148,25 +161,57 @@ enum OGMCaptureOutcome {
 
 @MainActor
 enum OGMCaptureExporter {
-    /// 画像の大きさ[pt]（2倍の画素数で保存する）と縮尺。横約8.5m・前方約7mが入る
+    /// 画像の大きさ[pt]（2倍の画素数で保存する）。縮尺は、全体が入るように画像ごとに決める（framing）
     private static let imageSize = CGSize(width: 600, height: 900)
-    private static let pointsPerMeter: CGFloat = 70
     private static let headerHeight: CGFloat = 156
+    /// 物差しの下地の高さ（地図は、ヘッダーと物差しの下の範囲に収める）
+    private static let rulerHeight: CGFloat = 50
+    /// 全体を入れるために縮尺を変える範囲[pt/m]と、地図の周りに残す余白[m]・最小の幅[m]
+    private static let maxPointsPerMeter: CGFloat = 70
+    private static let minPointsPerMeter: CGFloat = 25
+    private static let framingMarginMeters: Float = 1.0
+    private static let minimumSpanMeters: Float = 3.0
+
+    /// 画像に描く地図が、いつの地図か
+    enum MapMoment {
+        /// 到着と判定した瞬間
+        case arrival
+        /// 誘導を始めた瞬間（まだ到着していない、または到着しないまま終わった）
+        case start
+
+        var code: String { self == .arrival ? "arrival" : "start" }
+    }
 
     /// 写真アプリに保存してよいか（Info.plist に利用目的が無いまま保存するとアプリが強制終了する）
     private static var canSaveToPhotos: Bool {
         Bundle.main.object(forInfoDictionaryKey: "NSPhotoLibraryAddUsageDescription") != nil
     }
 
-    /// 誘導を始めた瞬間の地図を、書類フォルダに仮保存する（メインスレッドで呼ぶ）
-    static func saveDraft(snapshot: OGMMapView.Snapshot, info: OGMCaptureInfo) {
-        writeFiles(snapshot: snapshot, info: info, outcome: nil, metrics: nil)
+    /// 画像に描く地図を作る：到着時の地図（無ければ開始時の地図）に、開始時の経路と歩いた軌跡を重ねる。
+    /// 到着時・開始時の「その時点の経路」と次に向かう点は描かない（開始時の経路と紛らわしいため）
+    static func composeSnapshot(start: OGMMapView.Snapshot, arrival: OGMMapView.Snapshot?,
+                                trail: [simd_float2]) -> (snapshot: OGMMapView.Snapshot, moment: MapMoment) {
+        var snapshot = arrival ?? start
+        snapshot.startPath = start.path
+        snapshot.trail = trail
+        snapshot.path = []
+        snapshot.steeringPoint = nil
+        return (snapshot, arrival == nil ? .start : .arrival)
+    }
+
+    /// 記録中の地図を、書類フォルダに仮保存する（誘導開始時と到着時。メインスレッドで呼ぶ）
+    static func saveDraft(start: OGMMapView.Snapshot, arrival: OGMMapView.Snapshot?,
+                          trail: [simd_float2], info: OGMCaptureInfo) {
+        let composed = composeSnapshot(start: start, arrival: arrival, trail: trail)
+        writeFiles(snapshot: composed.snapshot, moment: composed.moment, info: info, outcome: nil, metrics: nil)
     }
 
     /// 誘導が終わったら、結果と指標を書き足して保存し直す。写真アプリにも保存し、一覧に1行足す
-    static func saveFinal(snapshot: OGMMapView.Snapshot, info: OGMCaptureInfo,
-                          outcome: OGMCaptureOutcome, metrics: OGMGuidanceMetrics) {
-        let image = writeFiles(snapshot: snapshot, info: info, outcome: outcome, metrics: metrics)
+    static func saveFinal(start: OGMMapView.Snapshot, arrival: OGMMapView.Snapshot?, trail: [simd_float2],
+                          info: OGMCaptureInfo, outcome: OGMCaptureOutcome, metrics: OGMGuidanceMetrics) {
+        let composed = composeSnapshot(start: start, arrival: arrival, trail: trail)
+        let image = writeFiles(snapshot: composed.snapshot, moment: composed.moment, info: info,
+                               outcome: outcome, metrics: metrics)
         if canSaveToPhotos {
             UIImageWriteToSavedPhotosAlbum(image, nil, nil, nil)
         }
@@ -234,11 +279,11 @@ enum OGMCaptureExporter {
 
     /// 画像とデータを書類フォルダに書く（同じ誘導なら同じファイル名で上書きする）。作った画像を返す
     @discardableResult
-    private static func writeFiles(snapshot: OGMMapView.Snapshot, info: OGMCaptureInfo,
+    private static func writeFiles(snapshot: OGMMapView.Snapshot, moment: MapMoment, info: OGMCaptureInfo,
                                    outcome: OGMCaptureOutcome?, metrics: OGMGuidanceMetrics?) -> UIImage {
-        let image = render(snapshot: snapshot, info: info, outcome: outcome, metrics: metrics)
+        let image = render(snapshot: snapshot, moment: moment, info: info, outcome: outcome, metrics: metrics)
         let png = image.pngData()
-        let json = makeJSON(snapshot: snapshot, info: info, outcome: outcome, metrics: metrics)
+        let json = makeJSON(snapshot: snapshot, moment: moment, info: info, outcome: outcome, metrics: metrics)
         let baseName = "OGM_" + fileStamp(info.date)
         DispatchQueue.global(qos: .utility).async {
             do {
@@ -257,12 +302,23 @@ enum OGMCaptureExporter {
 
     // MARK: - 画像
 
-    private static func render(snapshot: OGMMapView.Snapshot, info: OGMCaptureInfo,
+    private static func render(snapshot: OGMMapView.Snapshot, moment: MapMoment, info: OGMCaptureInfo,
                                outcome: OGMCaptureOutcome?, metrics: OGMGuidanceMetrics?) -> UIImage {
         let bounds = CGRect(origin: .zero, size: imageSize)
-        // 画面に出しているものとは別の地図を、画像を作るためだけに作る（進行方向が上）
+        // 画面に出しているものとは別の地図を、画像を作るためだけに作る。
+        // 点群は描かず、スタート・軌跡・経路・案内先が全部入る向き・縮尺に合わせる
         let mapView = OGMMapView(frame: bounds)
-        mapView.pointsPerMeter = pointsPerMeter
+        mapView.showsRawPoints = false
+        let mapRect = CGRect(x: 0, y: headerHeight + rulerHeight,
+                             width: imageSize.width, height: imageSize.height - headerHeight - rulerHeight)
+        if let fit = framing(for: snapshot, in: mapRect) {
+            mapView.framing = fit.framing
+            mapView.pointsPerMeter = fit.pointsPerMeter
+        } else {
+            mapView.pointsPerMeter = maxPointsPerMeter
+        }
+        mapView.scaleBarTop = headerHeight
+        mapView.scaleBarNote = "地図の上＝スタートから案内先の方向　赤の破線＝開始時の経路　青＝歩いた軌跡"
         mapView.update(snapshot)
 
         let format = UIGraphicsImageRendererFormat()
@@ -272,12 +328,45 @@ enum OGMCaptureExporter {
             UIColor.systemGray.setFill()
             context.fill(bounds)
             mapView.draw(bounds)
-            drawHeader(info: info, outcome: outcome, metrics: metrics,
+            drawHeader(moment: moment, info: info, outcome: outcome, metrics: metrics,
                        width: imageSize.width, in: context.cgContext)
         }
     }
 
-    private static func drawHeader(info: OGMCaptureInfo, outcome: OGMCaptureOutcome?,
+    /// 地図の向きと縮尺を決める：上＝スタートから案内先の方向。スタート・軌跡・開始時の経路・案内先・
+    /// 今の位置が、余白を付けて mapRect に収まるようにする（狭すぎるときは minimumSpanMeters まで広げる）
+    private static func framing(for snapshot: OGMMapView.Snapshot,
+                                in mapRect: CGRect) -> (framing: OGMMapView.Framing, pointsPerMeter: CGFloat)? {
+        guard let pose = snapshot.cameraPose else { return nil }
+        let startPath = snapshot.startPath.map { simd_float2($0.x, $0.z) }
+        let target = snapshot.seats.first { $0.kind == .target }?.positionXZ
+        let start = snapshot.trail.first ?? startPath.first ?? pose.positionXZ
+
+        var forward = pose.forwardXZ
+        if let goal = target ?? startPath.last, simd_length(goal - start) > 0.3 {
+            forward = simd_normalize(goal - start)
+        }
+        let right = simd_float2(-forward.y, forward.x)
+
+        var points = [start, pose.positionXZ] + snapshot.trail + startPath
+        if let target { points.append(target) }
+        let along = points.map { simd_dot($0 - start, forward) }
+        let across = points.map { simd_dot($0 - start, right) }
+        guard var minF = along.min(), var maxF = along.max(),
+              var minR = across.min(), var maxR = across.max() else { return nil }
+        minF -= framingMarginMeters; maxF += framingMarginMeters
+        minR -= framingMarginMeters; maxR += framingMarginMeters
+        let spanF = max(maxF - minF, minimumSpanMeters)
+        let spanR = max(maxR - minR, minimumSpanMeters)
+
+        let fitted = min(maxPointsPerMeter, mapRect.width / CGFloat(spanR), mapRect.height / CGFloat(spanF))
+        let center = start + forward * ((minF + maxF) / 2) + right * ((minR + maxR) / 2)
+        return (OGMMapView.Framing(centerXZ: center, forwardXZ: forward,
+                                   screenCenter: CGPoint(x: mapRect.midX, y: mapRect.midY)),
+                max(minPointsPerMeter, fitted))
+    }
+
+    private static func drawHeader(moment: MapMoment, info: OGMCaptureInfo, outcome: OGMCaptureOutcome?,
                                    metrics: OGMGuidanceMetrics?, width: CGFloat, in ctx: CGContext) {
         ctx.setFillColor(UIColor.black.withAlphaComponent(0.72).cgColor)
         ctx.fill(CGRect(x: 0, y: 0, width: width, height: headerHeight))
@@ -286,8 +375,13 @@ enum OGMCaptureExporter {
         timeFormatter.locale = Locale(identifier: "ja_JP")
         timeFormatter.dateFormat = "yyyy/MM/dd HH:mm:ss"
 
+        let title: String
+        switch moment {
+        case .arrival: title = "到着時の OGM"
+        case .start: title = outcome == nil ? "誘導開始時の OGM" : "誘導開始時の OGM（到着しなかった）"
+        }
         var lines: [(String, UIFont, UIColor)] = [
-            ("誘導開始時の OGM　" + timeFormatter.string(from: info.date), .boldSystemFont(ofSize: 15), .white)
+            (title + "　誘導開始 " + timeFormatter.string(from: info.date), .boldSystemFont(ofSize: 15), .white)
         ]
         if let outcome {
             let color: UIColor
@@ -334,7 +428,7 @@ enum OGMCaptureExporter {
 
     // MARK: - データ
 
-    private static func makeJSON(snapshot: OGMMapView.Snapshot, info: OGMCaptureInfo,
+    private static func makeJSON(snapshot: OGMMapView.Snapshot, moment: MapMoment, info: OGMCaptureInfo,
                                  outcome: OGMCaptureOutcome?, metrics: OGMGuidanceMetrics?) -> Data {
         func xyz(_ p: simd_float3) -> [String: Any] {
             ["x": Double(p.x), "y": Double(p.y), "z": Double(p.z)]
@@ -342,6 +436,7 @@ enum OGMCaptureExporter {
 
         var root: [String: Any] = [
             "capturedAt": ISO8601DateFormatter().string(from: info.date),
+            "mapMoment": moment.code,
             "planStatus": info.planStatus,
             "availableSeatCount": info.availableSeatCount,
             "personCount": info.personCount,
@@ -388,8 +483,8 @@ enum OGMCaptureExporter {
             }
             return ["x": Double(seat.positionXZ.x), "z": Double(seat.positionXZ.y), "kind": kind]
         }
-        root["path"] = snapshot.path.map(xyz)
-        if let steering = snapshot.steeringPoint { root["steeringPoint"] = xyz(steering) }
+        root["startPath"] = snapshot.startPath.map(xyz)
+        root["trail"] = snapshot.trail.map { ["x": Double($0.x), "z": Double($0.y)] }
         root["rawPoints"] = snapshot.rawPoints.map { point -> [String: Any] in
             var entry = xyz(point.worldPosition)
             entry["walkable"] = point.walkability == .walkable
@@ -415,17 +510,27 @@ extension ViewController {
         guidanceStartedAt = CACurrentMediaTime()
         guidanceStartedDate = Date()
         guidanceMetrics = OGMGuidanceMetrics()
+        arrivalOGMCapture = nil
         stateQueue.sync {
             ogmCaptureRequestedAt = CACurrentMediaTime()
             guidanceWalk.start()
         }
     }
 
-    /// 描画スレッドで取った地図を受け取る。誘導がもう終わっていれば捨てる
+    /// 描画スレッドで取った、誘導開始時の地図（と経路）を受け取る。誘導がもう終わっていれば捨てる
     func receiveOGMCapture(snapshot: OGMMapView.Snapshot, info: OGMCaptureInfo) {
         guard guidanceStartedAt != nil else { return }
         pendingOGMCapture = (snapshot, info)
-        OGMCaptureExporter.saveDraft(snapshot: snapshot, info: info)
+        OGMCaptureExporter.saveDraft(start: snapshot, arrival: nil, trail: [], info: info)
+    }
+
+    /// 到着と判定した瞬間の地図と、そこまでの軌跡を受け取る（到着し直したら新しい方で置き換える）
+    func receiveArrivalOGM(snapshot: OGMMapView.Snapshot, trail: [simd_float2]) {
+        guard guidanceStartedAt != nil else { return }
+        arrivalOGMCapture = (snapshot, trail)
+        if let start = pendingOGMCapture {
+            OGMCaptureExporter.saveDraft(start: start.snapshot, arrival: snapshot, trail: trail, info: start.info)
+        }
     }
 
     /// システムが到着と判定したときに呼ぶ。最初の到着判定までの時間だけを記録する
@@ -458,14 +563,20 @@ extension ViewController {
         guidanceStartedAt = nil
         guidanceStartedDate = nil
         var metrics = guidanceMetrics
-        metrics.walkedMeters = stateQueue.sync { () -> Float in
+        let walk = stateQueue.sync { () -> (meters: Float, trail: [simd_float2]) in
             ogmCaptureRequestedAt = nil
-            return guidanceWalk.stop()
+            let trail = guidanceWalk.trail
+            return (guidanceWalk.stop(), trail)
         }
+        metrics.walkedMeters = walk.meters
+        let arrival = arrivalOGMCapture
+        arrivalOGMCapture = nil
         if let capture = pendingOGMCapture {
             pendingOGMCapture = nil
-            OGMCaptureExporter.saveFinal(snapshot: capture.snapshot, info: capture.info,
-                                         outcome: outcome, metrics: metrics)
+            // 到着していれば、到着した瞬間までの軌跡（地図の自分の位置と合わせる）。していなければ終わりまで
+            OGMCaptureExporter.saveFinal(start: capture.snapshot, arrival: arrival?.snapshot,
+                                         trail: arrival?.trail ?? walk.trail,
+                                         info: capture.info, outcome: outcome, metrics: metrics)
         } else {
             OGMCaptureExporter.appendResult(startedAt: startedDate, outcome: outcome, metrics: metrics, info: nil)
         }

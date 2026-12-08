@@ -46,6 +46,8 @@ final class ViewController: UIViewController, ARSCNViewDelegate {
     var guidanceStartedAt: TimeInterval?
     var guidanceStartedDate: Date?
     var pendingOGMCapture: (snapshot: OGMMapView.Snapshot, info: OGMCaptureInfo)?
+    /// 検証用：到着と判定した瞬間の地図と、そこまでに歩いた軌跡（メインスレッド。終了時に画像にする）
+    var arrivalOGMCapture: (snapshot: OGMMapView.Snapshot, trail: [simd_float2])?
     /// 検証用：誘導中の指標（到着判定までの時間・聞き直し・案内先の切り替え。メインスレッド）
     var guidanceMetrics = OGMGuidanceMetrics()
     /// 検証用：誘導中に実際に歩いた距離（stateQueue で保護。描画スレッドが積み上げる）
@@ -307,6 +309,14 @@ final class ViewController: UIViewController, ARSCNViewDelegate {
                                       trackingText: trackingQuality.debugText)
             ogmCapture = (captureSnapshot, info)
         }
+        // 検証用：到着と判定した瞬間の地図と、そこまでに歩いた軌跡（保存する画像はこの地図にする）
+        var arrivalCapture: (snapshot: OGMMapView.Snapshot, trail: [simd_float2])?
+        if step.shouldBeginArrival {
+            let arrivalSnapshot = mapSnapshot ?? makeOGMMapSnapshot(cameraTransform: m, plan: plan,
+                                                                    confirmedTracks: step.confirmedTracks,
+                                                                    targetID: step.target?.id)
+            arrivalCapture = (arrivalSnapshot, stateQueue.sync { self.guidanceWalk.trail })
+        }
         let planLine = Self.planDebugLine(plan: plan, guidance: guidance) + " | 追跡:" + trackingQuality.debugText
         let statusSummary = "状況確認中\n空席(確定): \(step.availableSeatCount)  人: \(step.currentPersonCount)（最大\(step.maxPersonCount)）\n\(planLine)"
         let trackList = trackListText(confirmedTracks: step.confirmedTracks,
@@ -324,7 +334,10 @@ final class ViewController: UIViewController, ARSCNViewDelegate {
                 self.TextView.accessibilityValue = trackList
             }
             if step.shouldBeginArrival {
-                // 検証用：到着判定までの時間を記録する（最初の到着判定だけ）
+                // 検証用：到着した瞬間の地図を取っておき、到着判定までの時間を記録する（最初の到着判定だけ）
+                if let arrivalCapture = arrivalCapture {
+                    self.receiveArrivalOGM(snapshot: arrivalCapture.snapshot, trail: arrivalCapture.trail)
+                }
                 self.noteGuidanceArrival()
                 self.beginArrivalDecision()
             }
