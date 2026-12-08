@@ -7,7 +7,7 @@
 //   - 対応付け：座面の3D位置どうしの水平距離で行う（画面上の BBox の重なりは使わない）
 //   - 確定：同じ位置で一定時間・一定回数観測されたトラックだけを読み上げ・案内の対象にする
 //   - 位置：直近の観測の各軸中央値（作成時の1回に固定しない）
-//   - 空席らしさ：空席として観測されたら +1、座面に人が重なって見えたら -2 のスコアを積む。
+//   - 空席らしさ：空席として観測されたら +1、座面に人・物が重なって見えたら -3 のスコアを積む。
 //     画面に映っていないときはスコアを変えない（振り返っただけで忘れない）
 //   - 案内先：候補を一定時間集めてから最も近い空席を選び、埋まるか見失うまで固定する
 //
@@ -30,9 +30,10 @@ enum SeatTrackingConfig {
     static let occlusionMarginMeters: Float = 0.4
     /// 位置の中央値を取る直近の観測数
     static let positionHistoryCount = 10
-    /// 確定の条件：この回数以上、この秒数以上にわたって、この広がり以内で観測されること
+    /// 確定の条件：この回数以上、この秒数以上にわたって、この広がり以内で観測されること。
+    /// 推論は 0.4 秒ごとなので、0.8 秒＝続けて3回の観測（以前の 1.0 秒だと4回目まで待つことになっていた）
     static let confirmationMinObservations = 3
-    static let confirmationMinDuration: TimeInterval = 1.0
+    static let confirmationMinDuration: TimeInterval = 0.8
     static let confirmationMaxSpread: Float = 0.2
     /// 遠くから見ただけの席（近くで確かめていない）の広がりの条件。遠いと座面の中心の推定がばらつくため少し緩める
     static let confirmationMaxSpreadUnverified: Float = 0.3
@@ -46,9 +47,12 @@ enum SeatTrackingConfig {
     static let targetLossScore = -3
     static let scoreMax = 10
     static let scoreMin = -10
-    /// この秒数だけ観測（空席・人あり）がなければ忘れる。確定前のものは早めに捨てる
+    /// この秒数だけ観測（空席・人あり）がなければ忘れる。確定前のものは早めに捨てる。
+    /// 確定前を 3 → 8 秒に延ばした：状況確認で体を左右に回すと、席が画面にいるのは1回の通過で一瞬で、
+    /// 次に戻ってくるまで3秒以上空くことが多く、通過のたびに観測が数え直しになって空席になれなかったため。
+    /// 8秒あれば、左右に1往復する間の観測を合わせて確定できる（確定前の席は読み上げ・案内に使わないので安全側は変わらない）
     static let forgetConfirmedAfter: TimeInterval = 60
-    static let forgetTentativeAfter: TimeInterval = 3
+    static let forgetTentativeAfter: TimeInterval = 8
     /// 最初の案内先を選ぶ前に候補を集める秒数
     static let targetSelectionWindow: TimeInterval = 2.0
     /// 同時に持つトラックの上限
